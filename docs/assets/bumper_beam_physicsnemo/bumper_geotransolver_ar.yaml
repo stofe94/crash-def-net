@@ -1,0 +1,46 @@
+# Extend NVIDIA's bumper example and select its existing autoregressive model group.
+defaults:
+  - bumper_geotransolver_oneshot
+  - override model: geotransolver_autoregressive_rollout_training
+  - _self_
+
+experiment_name: Bumper-GeoTransolver-AR
+hydra:
+  run:
+    dir: ${oc.env:BUMPER_OUTPUT}/hydra
+training:
+  raw_data_dir: ${oc.env:BUMPER_DATA}/train
+  raw_data_dir_validation: ${oc.env:BUMPER_DATA}/val
+  global_features_filepath: ${oc.env:BUMPER_DATA}/GLOBAL_FEATURES.json
+  num_time_steps: 10        # 10 to 100 ms inclusive, with 0 ms for history
+  num_training_samples: 110
+  num_validation_samples: 14
+  num_dataloader_workers: 0
+  optimizer: adam
+  start_lr: 0.00028
+  end_lr: 0.000001
+  epochs: 80
+  validation_freq: 4
+  save_checkpoint_freq: 1
+  seed: 42
+  reproducible_sampling: true
+  amp: false
+  ckpt_path: ${oc.env:BUMPER_OUTPUT}/checkpoints
+  tensorboard_log_dir: ${oc.env:BUMPER_OUTPUT}/tensorboard
+datapipe:
+  measured_history: true
+  dt: 10.0                  # solver coordinates in mm, time in ms
+  static_features: [thickness]
+  dynamic_features: []
+  dynamic_targets: [stress_vm]
+  stats_dir: ${oc.env:BUMPER_OUTPUT}/stats
+model:
+  functional_dim: 5         # velocity xyz, shell thickness, previous stress
+  out_dim: 4                # acceleration xyz and change in von Mises stress
+  dt: ${datapipe.dt}
+  n_hidden: 64
+  n_head: 4
+  n_layers: 3
+  slice_num: 32
+inference:
+  raw_data_dir_test: ${oc.env:BUMPER_DATA}/test

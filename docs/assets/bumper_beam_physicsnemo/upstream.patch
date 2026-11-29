@@ -1,0 +1,95 @@
+--- a/examples/structural_mechanics/crash/datapipes/datapipe.py
++++ b/examples/structural_mechanics/crash/datapipes/datapipe.py
+@@ -1025,14 +1025,35 @@
+
+     sample_kinds = ("points",)
+
+-    def __init__(self, *args, **kwargs):
++    def __init__(self, *args, measured_history=False, **kwargs):
++        self.measured_history = measured_history
++        if measured_history:
++            if kwargs.get("sample_type") != "all_time_steps":
++                raise ValueError("Measured-history rollouts require all_time_steps")
++            kwargs["num_steps"] += 1  # keep the preceding 0 ms frame for initialization
+         super().__init__(*args, **kwargs)
+         self.edge_stats: dict[str, Any] = {}
++
++    def sample_from_frame(self, batch_idx, start, steps):
++        """Initialize from measured position history and stress, then forecast steps frames."""
++        positions = self.mesh_pos_seq[batch_idx]
++        if start < 1 or steps < 1 or start + steps >= len(positions):
++            raise ValueError("Requested rollout lies outside the recorded frames")
++        x, targets = self.build_xy(batch_idx, None)
++        series = self.target_series_data[batch_idx]
++        x.update(coords=positions[start], previous_coords=positions[start - 1],
++                 stress=series["stress_vm"][start].reshape(-1, 1),
++                 rollout_steps=torch.tensor(steps))
++        return SimSample(x, targets[:, start:start + steps],
++                         global_features=self._normalized_global_features(batch_idx),
++                         target_series=series)
+
+     def __getitem__(self, idx: int):
+         if not (0 <= idx < self._max_idx):
+             raise ValueError(f"Index {idx} out of range")
+         batch_idx, time_idx = self._resolve_idx(idx)
++        if self.measured_history:
++            return self.sample_from_frame(batch_idx, 1, self.num_steps - 2)
+         x, y = self.build_xy(batch_idx, time_idx)
+         gf = self._normalized_global_features(batch_idx)
+         # One-frame training samples do not need the full target series on device.
+--- a/examples/structural_mechanics/crash/models/rollout.py
++++ b/examples/structural_mechanics/crash/models/rollout.py
+@@ -285,10 +285,11 @@
+
+         # Initial states
+         y_t1 = coords  # [N,3]
+-        y_t0 = y_t1 - self.initial_vel * self.dt  # backstep using initial velocity
++        y_t0 = inputs.get("previous_coords", y_t1 - self.initial_vel * self.dt)
++        stress = inputs.get("stress")  # measured once at the first frame, in GPa
+
+         outputs: list[torch.Tensor] = []
+-        for t in range(self.rollout_steps):
++        for t in range(int(inputs.get("rollout_steps", self.rollout_steps))):
+             # Velocity normalization
+             vel = (y_t1 - y_t0) / self.dt
+             vel_norm = (vel - data_stats["node"]["norm_vel_mean"]) / (
+@@ -297,6 +298,8 @@
+
+             # Model input: vel_norm + features
+             fx_t = torch.cat([vel_norm, features], dim=-1)  # [N, 3+F]
++            if stress is not None:
++                fx_t = torch.cat((fx_t, stress / 0.1), dim=-1)
+
+             def step_fn(local_emb, geometry, local_pos):
+                 return super(GeoTransolverAutoregressiveRolloutTraining, self).forward(
+@@ -321,13 +324,17 @@
+
+             # De-normalize acceleration
+             acc = (
+-                outf * data_stats["node"]["norm_acc_std"]
++                outf[:, :3] * data_stats["node"]["norm_acc_std"]
+                 + data_stats["node"]["norm_acc_mean"]
+             )
+             vel = self.dt * acc + vel
+             y_t2 = self.dt * vel + y_t1
+
+-            outputs.append(y_t2)
++            if stress is None:
++                outputs.append(y_t2)
++            else:
++                stress = stress + 0.1 * outf[:, 3:4]  # residual in units of 0.1 GPa
++                outputs.append(torch.cat((y_t2, stress), dim=-1))
+             y_t1, y_t0 = y_t2, y_t1
+
+         return torch.stack(outputs, dim=0).transpose(0, 1)  # [N,T,3]
+--- a/examples/structural_mechanics/crash/readers/vtp_reader.py
++++ b/examples/structural_mechanics/crash/readers/vtp_reader.py
+@@ -158,7 +158,7 @@
+     disp_names = [
+         name
+         for name in poly.point_data.keys()
+-        if re.match(r"displacement_t0\.[0-9]{3}$", name)
++        if re.fullmatch(r"displacement_t[0-9]+\.[0-9]+", name)
+     ]
+     if not disp_names:
+         disp_names = [

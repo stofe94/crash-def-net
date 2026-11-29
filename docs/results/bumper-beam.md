@@ -99,3 +99,42 @@ published separately, as a paper or in another form.
 
 Trained and rolled out with the development state of v1.1.0. How to run it:
 [tutorial](../getting-started/bumper-beam.md).
+
+## PhysicsNeMo GeoTransolver on the curated VTP mesh
+
+An independent run of the NVIDIA PhysicsNeMo v2.3.0 crash example used the same 110 training,
+14 validation and seven test cases. The model takes positions at 0 and 10 ms and von Mises
+stress at 10 ms, then predicts nine frames through 100 ms. It also receives shell thickness,
+impact velocity, beam thickness scale and pole position. Training used seed 42. Of the
+checkpoints evaluated every four epochs, epoch 80 had the lowest validation rollout MSE.
+[NVIDIA example](https://github.com/NVIDIA/physicsnemo/tree/84ffe103a9e228335ca59987ed3674c0c2715195/examples/structural_mechanics/crash)
+· [Bumper configuration](../assets/bumper_beam_physicsnemo/bumper_geotransolver_ar.yaml)
+· [Changes to the NVIDIA example](../assets/bumper_beam_physicsnemo/upstream.patch)
+
+Both models were scored on Run224–Run230 at the same times. **The scoring meshes differ.**
+PhysicsNeMo uses all 13,676 points of the curated VTP surface and converts its cell stresses to
+point values. MGN-T uses the raw solver export. Its position RMSE includes 2,320 stationary
+pole nodes with zero position error, and its stress metrics exclude nodes without stress.
+These differences affect both the target fields and the averages, limiting what the figures
+can establish about the architectures alone.
+
+| Metric over the seven test runs | PhysicsNeMo GeoTransolver (VTP) | CrashDefNet v1.1.0 MGN-T (raw export) |
+|---|---:|---:|
+| Position RMSE-1 [mm] | 1.92 | 0.784 |
+| Position RMSE-all [mm] | 4.74 | 4.80 |
+| Position error / displacement [%] | 7.12 | 7.76 |
+| Position rel. L2 [×10⁻³] | 12.2 | 11.9 |
+| Stress RMSE-1 [MPa] | 32.8 | 29.8 |
+| Stress RMSE-all [MPa] | 46.8 | 63.2 |
+| Stress R-RMSE-all [%] | 9.09 | 7.60 |
+
+RMSE-1 uses a measured state before each prediction. RMSE-all follows each model’s own
+predictions. The GeoTransolver position RMSE by frame grows from 1.89 mm at 20 ms to
+6.11 mm at 100 ms. [GeoTransolver scores by run](../assets/bumper_beam_physicsnemo/per_run.csv)
+· [Errors by frame](../assets/bumper_beam_physicsnemo/per_frame.csv)
+
+![OpenRadioss and PhysicsNeMo GeoTransolver on the same VTP mesh for Run228](../assets/bumper_beam_physicsnemo/run228.gif)
+
+*Run228 is the solver run shown as `test_traj0128` in the MGN-T animation above.
+Both panels use the curated VTP surface and a fixed 0–1 GPa von Mises stress scale.
+The first frame is the measured 10 ms state. The right panel predicts the remaining frames.*
