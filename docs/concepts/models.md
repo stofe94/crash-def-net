@@ -119,7 +119,7 @@ velocity and stress per node
 
 ## MeshGraphNets (`meshgraphnets`)
 
-[`models/meshgraphnets.py`](https://github.com/stofe94/crash-def-net/blob/main/models/meshgraphnets.py), after Pfaff et al., *Learning
+[`models/meshgraphnets.py`](https://github.com/stofe94/crash-def-net/blob/main/models/meshgraphnets.py), after [Pfaff et al.][pdf-pfaff2021], *Learning
 Mesh-Based Simulation with Graph Networks* (ICLR 2021), Encode-Process-Decode with two
 edge sets:
 
@@ -142,7 +142,7 @@ step. On large meshes a deep stack is needed for effects to reach distant nodes
 
 ## MeshGraphNet-Transformer (`mgn_t`)
 
-[`models/mgn_t.py`](https://github.com/stofe94/crash-def-net/blob/main/models/mgn_t.py), after Iparraguirre et al.,
+[`models/mgn_t.py`](https://github.com/stofe94/crash-def-net/blob/main/models/mgn_t.py), after [Iparraguirre et al.][pdf-iparraguirre2026],
 *MeshGraphNet-Transformer: Scalable Mesh-based Learned Simulation for Solid Mechanics*
 (2026, [arXiv:2601.23177v4](https://arxiv.org/abs/2601.23177v4); table, section and
 page numbers in this repository refer to version 4 unless they name version 3).
@@ -160,8 +160,8 @@ Instead of 15 message passing steps, MGN-T uses
 
 followed by the decoder. MLPs use LeakyReLU and LayerNorm (paper Sec. 3.2).
 
-**Physics attention** (Transolver, Wu et al. 2024, with the eidetic states of
-Transolver++, Luo et al. 2025) avoids attention over all N nodes, which would cost
+**Physics attention** (Transolver, [Wu et al. 2024][pdf-wu2024], with the eidetic states of
+Transolver++, [Luo et al. 2025][pdf-luo2025]) avoids attention over all N nodes, which would cost
 O(N²):
 
 ```
@@ -173,8 +173,8 @@ x'_i = Σ_j w_ij z'_j                                 de-slicing: tokens -> node
 ```
 
 With P tokens the cost grows linearly with the number of nodes. A sinusoidal positional
-encoding of the undeformed structure (`mesh_pos`, without the actuator) is added before
-the transformer.
+encoding of the undeformed structure (`mesh_pos`, without the actuator) is concatenated with
+the node latents before the transformer.
 
 Paper settings for deforming_plate (Sec. 5.1 and Tab. 2, pp. 6–7): 2 + 2 message
 passing steps, 2 transformer blocks, 4 heads, **16 tokens**, ~0.5 M parameters,
@@ -186,18 +186,18 @@ size of 0.51 M. Every key: [`[model.mgn_t]`](../reference/configuration.md#model
 
 ### Assumptions where the MGN-T paper leaves gaps
 
-No code has been published for MGN-T. Where the paper does not specify a detail, the
+The MGN-T paper names no published code. Where it does not specify a detail, the
 following choices were made. Each one is marked in the code:
 
 1. **De-slicing** ("projects P back onto N" in the paper) uses the same slice weights
-   as slicing, as in Transolver.
+   as slicing, as in Transolver ([Wu et al. 2024][pdf-wu2024], Eq. 4).
 2. **Gumbel noise** −log(−log(ε)) is drawn with ε ~ U(0, 1), the standard form of the
    Gumbel trick, and only during training (the paper states ε ~ N(0, 1)).
 3. **Temperature** τ is kept positive with softplus; otherwise it could reach zero.
    The paper writes τ = τ₀ + Linear(x) with τ₀ = 1.0; with softplus the initial τ is
    `tau_init` + ln 2 (≈ 1.19 for the default 0.5).
 4. **Positional encoding:** 3 axes × sin/cos × `pe_frequencies` frequencies
-   (2⁰ … 2^(F−1)), normalized per graph to [0, 1]. The paper cites Vaswani et al. and
+   (2⁰ … 2^(F−1)), normalized per graph to [0, 1]. The paper cites [Vaswani et al.][pdf-vaswani2017] and
    gives no dimension.
 5. **Widths "64-32-64"** (version 3 only) are read as: message passing 64, transformer 32,
    refinement 64.
@@ -213,7 +213,7 @@ following choices were made. Each one is marked in the code:
 When a dataset has [run parameters](graphs.md#general-meshes-and-run-parameters)
 (e.g. the impact velocity of a run), CrashDefNet extends both architectures: they take them
 as the global input `u`
-of each graph and use full GraphNet blocks (Battaglia et al., 2018, Sec. 3.2) in their
+of each graph and use full GraphNet blocks ([Battaglia et al., 2018][pdf-battaglia2018], Sec. 3.2) in their
 message passing stages:
 
 - **Encoder:** its own MLP for `u`, followed by LayerNorm
@@ -241,3 +241,10 @@ then predicts the normalized *change* of every target that has a matching `*_pre
 input, instead of its absolute value. This needs an export with `--history 1`
 ([optional history](graphs.md#optional-history-history-1)). A freshly initialized network
 then starts at the "copy the previous value" baseline.
+
+[pdf-pfaff2021]: https://arxiv.org/pdf/2010.03409
+[pdf-iparraguirre2026]: https://arxiv.org/pdf/2601.23177
+[pdf-wu2024]: https://arxiv.org/pdf/2402.02366
+[pdf-luo2025]: https://arxiv.org/pdf/2502.02414
+[pdf-battaglia2018]: https://arxiv.org/pdf/1806.01261
+[pdf-vaswani2017]: https://arxiv.org/pdf/1706.03762

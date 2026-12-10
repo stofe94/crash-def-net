@@ -1,19 +1,23 @@
 # Bumper beam design of experiments
 
+!!! note "Made with an earlier version"
+    These results were trained and rolled out with the development state of v1.1.0 of
+    CrashDefNet; the rollout of the current version gives the same values.
+
 MGN-T on a design of experiments of the [bumper beam](bumper-beam.md): 135 OpenRadioss runs in
 which the geometry, the impact velocity, the shell thickness and the position of the pole vary.
 The model predicts the whole impact autoregressively from the undeformed state, 50 steps of
 2 ms, each state from its own previous prediction, with the contact to the pole and the
 self-contact of the structure rebuilt from the predicted geometry at every step, together with
 the von Mises, membrane and bending stress and the plastic strain. The design of experiments
-is that of Akhare et al. (2026), so the results stand next to theirs
+is that of [Akhare et al. (2026)][pdf-akhare2026], so the results stand next to theirs
 ([comparison](#comparison-with-akhare-et-al)).
 
 ![Rollout of an unseen test run: simulation and MGN-T](../assets/bumper_beam_doe_test_traj0127.gif)
 
 *Autoregressive rollout of test run 127 (`run4` of the dataset: geometry as designed, 5 m/s,
-thickness × 0.7, pole at y = 0), the test run at the median of the position error, from 0 to
-100 ms. Its combination of geometry, velocity, thickness and pole position did not occur in
+thickness × 0.7, pole at y = 0), one of the two median test runs by the position error, from 0
+to 100 ms. Its combination of geometry, velocity, thickness and pole position did not occur in
 training. Colour: von Mises stress, same scale in both panels. Grey: the pole.*
 
 ## Data
@@ -31,6 +35,9 @@ generation.
 | Mesh | 13,832 nodes of the structure and 4,880 of the meshed pole, the same in every run |
 | Splits | 108 / 13 / 14 runs, random with seed 42, as in the dataset |
 
+Every test run is a new combination of factor levels that also occur in training: the test
+measures interpolation within the design.
+
 The solver computes the impact against an analytic cylinder.
 [`utils/remesh_pole.py`](../guides/openradioss.md#a-pole-as-contact-partner) inserts it as a
 mesh at the position of each run, so that the pole acts on the structure through contact edges.
@@ -39,7 +46,7 @@ mesh at the position of each run, so that the pole acts on the structure through
 
 | | MGN-T |
 |---|---|
-| Architecture | as arXiv v4, 0.51 M parameters ([configuration](deforming-plate.md#mgn-t-configuration)); transformer over the structure, without the pole (`transformer_nodes = "structure"`) |
+| Architecture | as [arXiv v4][pdf-iparraguirre2026], 0.51 M parameters ([configuration](deforming-plate.md#mgn-t-configuration)); transformer over the structure, without the pole (`transformer_nodes = "structure"`) |
 | Contact edges | between bodies and for self-contact (`self_contact_aware`), radius 20 mm; each with the distance from the shell surface of the sender and the clearance between the shell surfaces ([contact gap](../concepts/graphs.md#general-meshes-and-run-parameters)) |
 | Inputs per node | node type, prescribed velocity, previous velocity and result fields, shell thickness and yield stress from the starter deck, distance to the [cylinder of the deck](../guides/openradioss.md#a-pole-as-contact-partner) and its normal, with markers for nodes without a result field, thickness or yield stress |
 | Inputs per mesh edge | besides the geometry, thickness and yield stress of the elements next to the edge |
@@ -47,7 +54,7 @@ mesh at the position of each run, so that the pole acts on the structure through
 | Loss | MSE of the targets, plus the length change of the mesh edges in a step and the velocity of the rigid body, each against the simulation, with weight 1 ([loss](../concepts/training.md#loss-and-optimizer-step)) |
 | Frames | training and rollout from the undeformed state at 0 ms |
 | Training | 25 epochs, batch 2, learning rate 2 · 10⁻⁴ to 10⁻⁶ (cosine), noise 0.05 mm and 5 MPa, scheduled sampling over 3 steps, seed 42; **7 h 18 min** |
-| Hardware | 1× NVIDIA RTX A4000 (16 GB); GPU 5.3 GB, RAM 11.8 GB in the main process |
+| Hardware | 1× NVIDIA RTX A4000 (16 GB); GPU 5.2 GiB, RAM 11.8 GiB in the main process |
 | Model selection | rollouts of the 13 validation runs after every epoch, by the position error over the rollout and at its last step; epoch 25, the last |
 | Rollout | 50 autoregressive steps from 0 to 100 ms, 14 test runs |
 
@@ -76,6 +83,11 @@ ground truth since the initial state
 the comparison below
 ([relative L2 position error](../concepts/metrics.md#relative-l2-position-error)).
 
+The position error, the distance between predicted and simulated position as the root mean
+square over the nodes, averages 11.5 mm over the 50 steps and is 18.6 mm at 100 ms, when the
+simulated structure has moved by 163 mm. The vehicle springs back in all 9 test runs in which
+it does in the simulation. A rollout takes about 8 s per run on the GPU of the training.
+
 ![Error over the rollout](../assets/bumper_beam_doe_error_per_step.png)
 
 *Position error and stress RMSE per frame over the 14 test runs: mean, best and worst run;
@@ -83,47 +95,54 @@ dashed: the displacement of the ground truth.*
 
 ## Comparison with Akhare et al.
 
-[Akhare et al. (2026)](https://arxiv.org/abs/2605.27758) use the same design of experiments
-(Sec. 5.1: the same five factors and levels, 135 runs, split 80 / 10 / 10 %) and report the
-relative L2 error of the positions on their test runs (Table 3). CrashDefNet computes the same
-metric on its test runs:
-
-| Test, position rel. L2, mean over the 50 steps | ×10⁻³ |
-|---|---|
-| Transolver, Adam / Muon | 9.37 / 9.12 |
-| GeoTransolver, Adam / Muon | 9.40 / 7.32 |
-| GeoTransolver with FLARE, Adam / Muon | 8.37 / 6.80 |
-| CrashDefNet, MGN-T | 23.7 |
+[Akhare et al. (2026)][pdf-akhare2026] use the same design of experiments
+(Sec. 5.1: the same factors and levels, 135 runs, split 80 / 10 / 10 %) and report a
+relative L2 test error (Table 3; the [README of their code example][example-readme] gives these
+models as one-shot). Their values are lower than the 23.7 × 10⁻³ of CrashDefNet, with models
+that predict the later states directly from the initial state; the autoregressive rollout on
+this design they report as unstable ([Akhare et al.][pdf-akhare2026], Table 2). The results stand
+next to each other as a placement, not as a ranking: a controlled comparison would need both
+approaches trained on the same data, split and outputs.
 
 How the two set-ups differ:
 
 - **Time:** CrashDefNet predicts step by step from the undeformed state, each state from its
   own previous prediction ([why autoregressive](../concepts/overview.md#why-autoregressive)).
-  Akhare et al. compare time schemes on this dataset (Sec. 6.1):
+  [Akhare et al.][pdf-akhare2026] compare time schemes on this dataset (Sec. 6.1):
   one-shot and time-conditional prediction map the initial state to the later states directly;
-  the autoregressive rollout over the 50 steps is reported as unstable (Table 2).
-- **Outputs:** there the positions; here positions, von Mises, membrane and bending stress
+  time-conditional prediction has the highest accuracy, one-shot prediction a competitive one
+  with minimal training overhead. Their autoregressive rollout maintains its accuracy over the
+  14 steps of a car crash; over the 50 steps here it is reported as unstable (Table 2).
+- **Outputs:** there the positions are compared, and the
+  [bumper beam configurations][example-config] of their code example predict plastic strain and
+  von Mises stress as well; here positions, von Mises, membrane and bending stress
   and plastic strain, with the contact to the pole and the self-contact taken from the
   predicted geometry at every step.
-- **Test runs:** both 10 % of the 135 runs; the assignment of Akhare et al. is not published.
-- **Nodes:** here every node of the structure and of the rigid body, without the pole.
+- **Metric:** the [relative L2 position error](../concepts/metrics.md#relative-l2-position-error)
+  depends on the origin of the coordinates and on the nodes it covers. The value of CrashDefNet is
+  its mean over the 50 steps, over every node of the structure and of the rigid body, without the
+  pole; which nodes the metric of [Akhare et al.][pdf-akhare2026] covers is not stated.
+- **Test runs:** both 10 % of the 135 runs; which ones in [Akhare et al.][pdf-akhare2026] is not stated.
 - **Data:** the runs here are computed independently from the published recipe; the
   dataset card lists where they differ from it.
 
 ## Discussion
 
-Over the whole impact, 50 steps from the undeformed state, the model carries the deformation
-on its own predictions in every test run: the position error stays below the displacement in
-all 14 runs, at a median of 8 % of it, and the stress error at 9 to 14 % of the largest
-stress of the run.
+Over the whole impact, 50 steps from the undeformed state, the rollout does not diverge in any
+of the 14 test runs: at every step the position error stays below the largest displacement the
+run has reached up to then. Over the rollout the position error is 8 % of the displacement in the
+median run, and the stress error 9 to 14 % of the largest stress of the run. In two runs in which
+the structure springs back, the error ends slightly above the displacement that remains.
 
-A scientific evaluation of the results is planned for later releases of CrashDefNet and will be
-published separately, as a paper or in another form.
+The method and these results are described and discussed in the preprint
+[*CrashDefNet: Autoregressive Crash Prediction on Finite Element Meshes with Contact and
+Material State in the Loop*][pdf-stocker2026] (F. Stocker, 2026,
+[doi:10.5281/zenodo.25070424](https://doi.org/10.5281/zenodo.25070424)).
 
 ## Reproducing
 
-About 43 GB of disk space: the dataset 16 GB (6.5 GB to download, one zip per run, unpacked
-and deleted by the second command), with the meshed pole 22 GB, the export 3.7 GB,
+About 46 GB of disk space: the dataset 17 GB (6.9 GB to download, one zip per run, unpacked
+and deleted by the second command), with the meshed pole 23 GB, the export 3.9 GB,
 checkpoints and rollout 1.6 GB. `huggingface_hub` for the download
 (`pip install huggingface_hub`).
 
@@ -141,7 +160,13 @@ python predict/rollout.py --config examples/bumper_beam_doe/rollout.toml
 
 The configs in `examples/bumper_beam_doe/` hold the settings of the run above; the rollout
 evaluates it on the test split and renders the animation of the run at the median. The
-[bumper beam tutorial](../getting-started/bumper-beam.md) explains each step on the smaller
-dataset.
+[tutorial](../getting-started/bumper-beam.md) explains each step.
 
-Trained and rolled out with the development state of v1.1.0.
+Trained and rolled out with the development state of v1.1.0; the rollout of the current version
+gives the same values.
+
+[pdf-iparraguirre2026]: https://arxiv.org/pdf/2601.23177
+[pdf-stocker2026]: https://zenodo.org/records/25070424/files/crashdefnet_whitepaper_zenodo.pdf
+[pdf-akhare2026]: https://arxiv.org/pdf/2605.27758
+[example-readme]: https://github.com/NVIDIA/physicsnemo/blob/22bb35e/examples/structural_mechanics/crash/README.md#models
+[example-config]: https://github.com/NVIDIA/physicsnemo/blob/22bb35e/examples/structural_mechanics/crash/conf/bumper_geotransolver_oneshot.yaml

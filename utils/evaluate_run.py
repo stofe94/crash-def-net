@@ -99,9 +99,9 @@ METRICS = [
     ("stress_r_rmse_all", "Stress R-RMSE-all"),
 ]
 REL_L2_NOTE = ("Position rel. L2: ||x_pred − x_true|| / ||x_true|| per step over the nodes and "
-               "their coordinates, in place of the pooled value the mean over the trajectories "
-               "and steps (as in Nabian et al., arXiv:2510.15201); it depends on the origin of "
-               "the coordinates.")
+               "their coordinates, as in the evaluation script of the PhysicsNeMo crash example; "
+               "in place of the pooled value the mean over the trajectories and steps; it depends "
+               "on the origin of the coordinates.")
 # A trajectory this many times above the median is listed among the findings.
 FAR_ABOVE_MEDIAN = 3.0
 # Range of the selection criterion over this many last evaluations.

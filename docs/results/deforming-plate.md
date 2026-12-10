@@ -10,7 +10,7 @@ The two architectures in CrashDefNet, **MeshGraphNets (MGN)** and
 of the papers. The runs are deliberately small: a subset of the data, one GPU, a few
 hours. Both models share data, seed, budget and recipe of the
 [comparison protocol](../guides/comparison-protocol.md) and the contact edges
-(`self_contact_aware`): MGN-T as in arXiv v4 ([configuration](#mgn-t-configuration)),
+(`self_contact_aware`): MGN-T as in [arXiv v4][pdf-iparraguirre2026] ([configuration](#mgn-t-configuration)),
 MeshGraphNets in paper size as the [comparable baseline](../guides/comparison-protocol.md#baselines).
 The runs show that the pipeline works end to end and how the architectures behave; they
 are **not** a reproduction of the papers' numbers.
@@ -26,7 +26,7 @@ motion is prescribed.*
 | | MGN-T (paper configuration) | MeshGraphNets (comparable baseline) |
 |---|---|---|
 | Architecture | 2 + 2 message passing steps, 2 transformer blocks over the plate nodes, 16 physics tokens, widths 80 / 48 ([configuration](#mgn-t-configuration)) | 15 message passing steps, latent 128 |
-| Contact edges | between bodies and for self-contact (`self_contact_aware`, paper v4) | the same (paper: all pairs within the contact radius, `all`; Pfaff et al. 2021, Sec. 3.1 on p. 4) |
+| Contact edges | between bodies and for self-contact ([`self_contact_aware`](../concepts/graphs.md#world-edge-variants-model-world_edges)) | the same (paper: all pairs within the contact radius, `all`; [Pfaff et al. 2021][pdf-pfaff2021], Sec. 3.1 on p. 4) |
 | Parameters | **0.51 M** | 3.85 M |
 | Data | DeepMind's original splits: 100 / 30 / 20 trajectories drawn from `train` / `valid` / `test.tfrecord` (seed 42), 100 frames per trajectory at stride 4 | same |
 | Training | batch 8, all 60 epochs, **2 h 54 min** (~2 min 45 s per epoch) | batch 8, all 60 epochs, 7 h 34 min (~7 min 15 s per epoch) |
@@ -42,7 +42,7 @@ with its edges, appear as reference rows below.
 
 ## MGN-T configuration
 
-MGN-T is trained in the configuration of its paper (Iparraguirre et al., arXiv v4,
+MGN-T is trained in the configuration of its paper ([Iparraguirre et al.][pdf-iparraguirre2026], [arXiv v4][pdf-iparraguirre2026],
 Sec. 3 and 5.1; every key in [compare architectures](../guides/compare-architectures.md#3-configs)),
 with a global stage over the simulated structure only. The actuator thus acts on the plate
 through contact, and the plate passes the load on through its material.
@@ -53,18 +53,20 @@ assumptions are listed in [models](../concepts/models.md#assumptions-where-the-m
 | Setting | Value | Why |
 |---|---|---|
 | Latent / token width | 80 / 48, 0.51 M parameters | v4 gives ~0.5 M parameters (Tab. 2) but no widths |
+| Contact edges | `self_contact_aware` | v4: pairs within a contact radius, for contact and self-contact (Sec. 3.1); which pairs of one body are left out is not stated |
 | Initial temperature | τ₀ = 1.0 (`tau_init = 0.31`) | the paper's τ₀; softplus keeps τ positive |
 | Positional encoding | 4 frequencies (`pe_frequencies`) | not given in the paper |
 | Feed-forward width | 4 × token width (`ffn_ratio`) | standard value; not given in the paper |
 
 ## Results
 
-Metrics as in the MGN-T paper (arXiv v4, App. A on p. 12;
+Metrics as in the MGN-T paper ([arXiv v4][pdf-iparraguirre2026], App. A on p. 12;
 [metrics](../concepts/metrics.md#rollout-metrics)): **q** node position (m), **σ** von Mises
 stress (Pa); **RMSE-all** over the whole rollout, **RMSE-1** one step from the ground-truth
 state; **20 test traj. (pooled)** one RMSE over all test trajectories together, as in the
 papers, **median trajectory** the median of the RMSEs of the single trajectories; **±**
-standard error over the test trajectories.
+standard error over the test trajectories (own runs and MeshGraphNets), in the MGN-T row the
+± of its table.
 
 | Model | Params | q RMSE-all [mm] | σ RMSE-all [kPa] | q RMSE-1 [mm] | σ RMSE-1 [kPa] |
 |---|---|---|---|---|---|
@@ -72,15 +74,16 @@ standard error over the test trajectories.
 | MeshGraphNets (`self_contact_aware`) · own (20 test traj.) | 3.85 M | 26.4 ± 4.9 | **16.1 ± 1.9** | 1.36 ± 0.26 | **7.15 ± 0.77** |
 | MGN-T · own, median trajectory | 0.51 M | 5.62 | 15.3 | 0.339 | 10.2 |
 | MeshGraphNets (`self_contact_aware`) · own, median trajectory | 3.85 M | **4.64** | **11.0** | **0.277** | **5.22** |
-| *MGN-T · paper (Tab. 3)* | *0.5 M* | *3.16 ± 0.25* | *5.83 ± 0.34* | *0.100 ± 0.005* | *3.87 ± 0.17* |
-| *MGN · Pfaff et al. 2021 (Tab. 1)* | *2.0 M* | *15.1 ± 4.0* | *–* | *0.25 ± 0.05* | *–* |
+| *MGN-T · paper (Tab. 3)* | *0.5 M* | *3.16 ± 0.25* | *5.83 ± 0.34* | *0.10 ± 0.005* | *3.87 ± 0.17* |
+| *MGN · [Pfaff et al. 2021][pdf-pfaff2021] (Tab. 1)* | *2.0 M* | *15.1 ± 4.0* | *–* | *0.25 ± 0.05* | *–* |
 
-Reference rows: MGN-T from Iparraguirre et al. (arXiv v4, Tab. 3), MGN from Pfaff et al.
-(ICLR 2021, Tab. 1; parameter count from the MGN-T paper, Tab. 2).
+Reference rows: MGN-T from [Iparraguirre et al.][pdf-iparraguirre2026] ([arXiv v4][pdf-iparraguirre2026], Tab. 3), MGN from [Pfaff et al.][pdf-pfaff2021]
+(ICLR 2021, Tab. 1; parameter count from the MGN-T paper, Tab. 2). The papers print the RMSE as
+×10⁻³ without units; the table reads q in m and σ in MPa.
 
 ![Error over the test trajectories](../assets/error_per_trajectory.png)
 
-All metrics next to the values of both papers (whiskers: standard error):
+All metrics next to the values of both papers (whiskers: ± as in the table):
 
 ![Absolute errors compared with the MGN-T and MeshGraphNets papers](../assets/absolute_errors.png)
 
@@ -117,9 +120,9 @@ the unloading phase, where the plate springs back:
 |---|---|---|
 | Training data | MeshGraphNets: 1,000 trajectories per dataset (App. A.1; DeepMind's training split holds 1,200); MGN-T: not stated | 100 trajectories |
 | Time step | both: stride 1, 400 rollout steps | stride 4, 98 rollout steps |
-| MGN-T configuration | MGN-T: arXiv v4 | arXiv v4; open values as [above](#mgn-t-configuration) |
-| Contact edges of MeshGraphNets | MeshGraphNets: all pairs within the contact radius (`all`) | `self_contact_aware`, as MGN-T |
-| Training | MGN-T: 25 epochs, batch 32 (arXiv v4, Sec. 5.1); ~8 h on an RTX 4090 (v3) | MGN-T: 60 epochs, batch 8, 2 h 54 min on an RTX A4000 |
+| MGN-T configuration | MGN-T: [arXiv v4][pdf-iparraguirre2026] | [arXiv v4][pdf-iparraguirre2026]; open values as [above](#mgn-t-configuration) |
+| Contact edges of MeshGraphNets | MeshGraphNets: all pairs within the contact radius (`all`) | `self_contact_aware`, as in the MGN-T run |
+| Training | MGN-T: 25 epochs, batch 32 ([arXiv v4][pdf-iparraguirre2026], Sec. 5.1); ~8 h on an RTX 4090 ([v3](https://arxiv.org/pdf/2601.23177v3)) | MGN-T: 60 epochs, batch 8, 2 h 54 min on an RTX A4000 |
 | Test set | MeshGraphNets: 100 trajectories (App. A.1); MGN-T: size not stated | 20 trajectories |
 
 - **RMSE-1** is not comparable: at stride 4 the nodes move about four times as far per
@@ -145,3 +148,6 @@ of the current version predicts every frame after the initial state, one step mo
 v0.4.0, so RMSE-all differs by a few percent (MGN-T: 12.1 instead of 12.2 mm over all 20 test
 trajectories, 5.76 instead of 5.62 mm on the median trajectory); RMSE-1 is the same. How to
 run it: [compare architectures](../guides/compare-architectures.md).
+
+[pdf-pfaff2021]: https://arxiv.org/pdf/2010.03409
+[pdf-iparraguirre2026]: https://arxiv.org/pdf/2601.23177

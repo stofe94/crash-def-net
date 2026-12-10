@@ -123,7 +123,7 @@ training gives similar, not identical numbers.
 
 ## Next steps
 
-- [Tutorial: bumper beam](bumper-beam.md): a real crash case, from
+- [Tutorial: bumper beam design of experiments](bumper-beam.md): a real crash case, from
   the OpenRadioss runs to the prediction.
 - [Compare architectures](../guides/compare-architectures.md): two
   architectures on a larger dataset, next to the published values.

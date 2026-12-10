@@ -4,7 +4,7 @@ OpenRadioss is an open explicit finite element solver for crash. The exporter re
 d3plot files converted from the animation files, together with the starter deck `*_0000.rad`,
 which holds the model definition that a d3plot does not: one folder per run. Needs
 `lasso-python` (`pip install lasso-python`). The whole chain on a real crash example, from the
-download to the trained model: [tutorial: bumper beam](../getting-started/bumper-beam.md).
+download to the trained model: [tutorial: bumper beam design of experiments](../getting-started/bumper-beam.md).
 
 !!! warning "Early stage of development"
     The processing of OpenRadioss runs is at an early stage of development. It is verified on a
@@ -28,7 +28,7 @@ python -m dataset_preprocessor.export --raw-format d3plot --raw-dir my_runs --so
 The options are those of [LS-DYNA runs](ls-dyna.md#export), as both are read as d3plot.
 The parts and what each of them is are best defined in an
 [export config](export.md#define-the-dataset-in-a-config-file), as in
-[`examples/bumper_beam/export.toml`](https://github.com/stofe94/crash-def-net/blob/main/examples/bumper_beam/export.toml).
+[`examples/bumper_beam_doe/export.toml`](https://github.com/stofe94/crash-def-net/blob/main/examples/bumper_beam_doe/export.toml).
 Units follow the deck: kg, mm, ms give a stress in GPa.
 
 ## The starter deck

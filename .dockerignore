@@ -11,6 +11,7 @@
 !utils/
 !docker/entrypoint.sh
 !pyproject.toml
+!code_version.json
 
 # Python caches inside the included folders
 **/__pycache__

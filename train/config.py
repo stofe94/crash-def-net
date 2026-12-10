@@ -36,10 +36,11 @@ from train.early_stopping import CRITERIA
 SCHEDULERS = ("exponential", "plateau", "cosine", "none")
 LOSS_TYPES = ("mse", "mae", "huber", "smooth_l1")
 ARCHITECTURES = ("meshgraphnets", "mgn_t")
+MIXED_PRECISION = ("none", "bf16")
 # Fields with a fixed set of values: checked on construction, listed in the reference.
 CHOICES = {"architecture": ARCHITECTURES, "world_edges": WORLD_EDGE_MODES,
            "mgn_t_transformer_nodes": TRANSFORMER_NODES, "scheduler": SCHEDULERS,
-           "loss_type": LOSS_TYPES}
+           "loss_type": LOSS_TYPES, "mixed_precision": MIXED_PRECISION}
 # Up to v0.2.0 the architecture was misspelled "meshgraphnet"; it was corrected to
 # "meshgraphnets" to match the name of the method, MeshGraphNets (Pfaff et al., 2021).
 # Configs and checkpoints of v0.2.0 still carry the old spelling, so it is translated
@@ -87,8 +88,11 @@ class TrainingConfig:
                                         "fit into RAM")
     cache_frames: int = setting(0, "lazy: frames kept per process, least recently used out; "
                                    "0: no cache")
-    static_cache_mb: float = setting(1024, "lazy: static graph data (mesh edges, world edge "
-                                           "selection, rest positions) kept per process, in MB")
+    static_cache_mb: float = setting(1024, "static graph data kept per process with lazy "
+                                           "loading (mesh edges, world edge selection, rest "
+                                           "positions), and the exclusion lists of "
+                                           "`self_contact_aware` kept on the training "
+                                           "device, in MB")
     local_features: Optional[List[str]] = setting(
         None, "local input features the model sees: static node features of the export by "
               "name (`static_feature_names` in `metadata.json`); `[]`: none; unset: all")
@@ -155,11 +159,28 @@ class TrainingConfig:
     # [training]
     epochs: int = setting(100, "training epochs")
     batch_size: int = setting(2, "graphs per optimizer step (MeshGraphNets paper 2, MGN-T "
-                                 "paper 32)")
+                                 "paper 32); on several GPUs those of all processes, a "
+                                 "multiple of their number")
     micro_batch_size: Optional[int] = setting(
-        None, "machine setting: graphs per forward pass, a divisor of `batch_size`; "
-              "`batch_size / micro_batch_size` passes make one optimizer step with the same "
-              "result. Unset: `batch_size`")
+        None, "machine setting: graphs per forward pass, a divisor of `batch_size` (on "
+              "several GPUs of the graphs per process); the passes of a batch make one "
+              "optimizer step with the same result. Unset: `batch_size`")
+    activation_checkpointing: bool = setting(
+        False, "machine setting: recompute the activations of every encoder, message passing "
+               "and transformer block and the decoder in the backward pass instead of "
+               "storing them: less GPU memory per sample for about one more forward pass, "
+               "with the same result")
+    subgraph_nodes: Optional[int] = setting(
+        None, "machine setting: graphs with more nodes run in patches of at most this many "
+              "nodes, each as a subgraph with the halo its predictions depend on: the same "
+              "predictions and gradients with the memory of one subgraph, for about one more "
+              "forward pass (MGN-T: two). Also in validation and rollout. Unset: whole graphs")
+    mixed_precision: str = setting(
+        "none", "`bf16`: the training passes run in bfloat16 (autocast), with less activation "
+                "memory; the numerics change, so compare with a run in `none` (float32). "
+                "Validation and rollouts stay in float32. On a GPU without bfloat16 (NVIDIA "
+                "before Ampere) the training warns and runs in float32 with "
+                "`activation_checkpointing`")
     learning_rate: float = setting(1e-4, "initial learning rate of Adam (MeshGraphNets and "
                                          "MGN-T papers: 1e-4)")
     weight_decay: float = setting(0.0, "weight decay of Adam")
@@ -225,7 +246,10 @@ class TrainingConfig:
                                               "nodes by the model's prediction (history layout "
                                               "only)")
     scheduled_sampling_start_ratio: float = setting(1.0, "share of the nodes that keep the "
-                                                         "ground truth at epoch 0")
+                                                         "ground truth at the start of the "
+                                                         "warmup, from which it falls; the "
+                                                         "first epoch keeps it on all nodes, "
+                                                         "whatever this value")
     scheduled_sampling_end_ratio: float = setting(0.3, "share of the nodes that keep the "
                                                        "ground truth after the warmup")
     scheduled_sampling_warmup_epochs: int = setting(50, "epochs over which the share goes "
@@ -270,6 +294,8 @@ class TrainingConfig:
                 and self.batch_size % self.micro_batch_size == 0):
             raise ValueError(f"micro_batch_size must divide batch_size {self.batch_size}, "
                              f"got {self.micro_batch_size}")
+        if self.subgraph_nodes is not None and self.subgraph_nodes < 1:
+            raise ValueError(f"subgraph_nodes must be >= 1, got {self.subgraph_nodes}")
         if None not in (self.start_frame, self.end_frame) and self.end_frame <= self.start_frame:
             raise ValueError(f"end_frame {self.end_frame} must come after start_frame "
                              f"{self.start_frame}")
@@ -377,6 +403,19 @@ class TrainingConfig:
         """Micro-batches per optimizer step."""
         return self.batch_size // (self.micro_batch_size or self.batch_size)
 
+    def local_batch(self, processes: int = 1) -> Tuple[int, int]:
+        """(graphs per forward pass, forward passes per optimizer step) of one of
+        ``processes`` data-parallel processes; ``batch_size`` counts the graphs of all."""
+        if self.batch_size % processes:
+            raise ValueError(f"batch_size {self.batch_size} must be a multiple of the "
+                             f"{processes} processes")
+        local = self.batch_size // processes
+        micro = min(self.micro_batch_size or local, local)
+        if local % micro:
+            raise ValueError(f"micro_batch_size {micro} must divide the {local} graphs per "
+                             "process")
+        return micro, local // micro
+
     def resolve_lr_decay_steps(self, steps_per_epoch: int) -> None:
         """``decay_steps = "auto"``: the LR reaches ``min_lr`` at the end of the last
         epoch. ``epochs`` counts from the start of the run, also when resuming."""
@@ -399,9 +438,13 @@ class TrainingConfig:
         else:
             unused.add("world_edge_exclude_distance")
         if not self.lazy_loading:
-            unused |= {"cache_frames", "static_cache_mb"}
+            unused.add("cache_frames")
+            if self.world_edges != "self_contact_aware":
+                unused.add("static_cache_mb")
         if self.micro_batch_size is None:
             unused.add("micro_batch_size")
+        if self.subgraph_nodes is None:
+            unused.add("subgraph_nodes")
         if self.scheduler != "exponential":
             unused.add("lr_decay_steps")
         if self.scheduler != "plateau":
@@ -466,6 +509,9 @@ TOML_KEYS = {
     "training.epochs": "epochs",
     "training.batch_size": "batch_size",
     "training.micro_batch_size": "micro_batch_size",
+    "training.activation_checkpointing": "activation_checkpointing",
+    "training.subgraph_nodes": "subgraph_nodes",
+    "training.mixed_precision": "mixed_precision",
     "training.learning_rate": "learning_rate",
     "training.weight_decay": "weight_decay",
     "training.max_grad_norm": "max_grad_norm",

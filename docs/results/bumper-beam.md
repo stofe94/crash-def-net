@@ -1,5 +1,9 @@
 # Bumper beam against a pole
 
+!!! note "Made with an earlier version"
+    These results were trained and rolled out with the development state of v1.1.0 of
+    CrashDefNet; the rollout of the current version gives the same values.
+
 MGN-T on a real crash case: OpenRadioss runs of a bumper beam that hits a rigid pole. The model
 predicts the impact autoregressively, each state from its own previous prediction, with the
 contact to the pole and the self-contact of the structure rebuilt from the predicted geometry at
@@ -38,7 +42,7 @@ identical.
 
 | | MGN-T |
 |---|---|
-| Architecture | as arXiv v4, 0.51 M parameters ([configuration](deforming-plate.md#mgn-t-configuration)); transformer over the structure, without the pole (`transformer_nodes = "structure"`) |
+| Architecture | as [arXiv v4][pdf-iparraguirre2026], 0.51 M parameters ([configuration](deforming-plate.md#mgn-t-configuration)); transformer over the structure, without the pole (`transformer_nodes = "structure"`) |
 | Contact edges | between bodies and for self-contact (`self_contact_aware`), radius 30 mm; each with the distance from the shell surface of the sender and the clearance between the shell surfaces ([contact gap](../concepts/graphs.md#general-meshes-and-run-parameters)) |
 | Inputs per node | node type, prescribed velocity, previous velocity and result fields, shell thickness and yield stress from the starter deck, distance to the [cylinder of the deck](../guides/openradioss.md#a-pole-as-contact-partner) and its normal, with markers for nodes without a result field, thickness or yield stress |
 | Inputs per mesh edge | besides the geometry, thickness and yield stress of the elements next to the edge |
@@ -75,9 +79,9 @@ Test split, 7 runs ([metrics](../concepts/metrics.md#rollout-metrics)):
 
 Position error / displacement: the position error as a share of the displacement of the
 ground truth since the initial state
-([internal metrics](../concepts/metrics.md#internal-metrics)). Position rel. L2: as in the
-crash studies of Nabian et al. and Akhare et al., on the coordinates of the dataset
-([relative L2 position error](../concepts/metrics.md#relative-l2-position-error)).
+([internal metrics](../concepts/metrics.md#internal-metrics)). Position rel. L2: the
+[relative L2 position error](../concepts/metrics.md#relative-l2-position-error), on the
+coordinates of the dataset.
 
 ![Error over the rollout](../assets/bumper_beam_error_per_step.png)
 
@@ -97,5 +101,27 @@ processing of such data is at an early stage of development
 A scientific evaluation of the results is planned for later releases of CrashDefNet and will be
 published separately, as a paper or in another form.
 
-Trained and rolled out with the development state of v1.1.0. How to run it:
-[tutorial](../getting-started/bumper-beam.md).
+## Reproducing
+
+About 10 GB of disk space and `huggingface_hub` for the download
+(`pip install huggingface_hub`).
+
+```bash
+hf download AIRBORNEPANDA/BumperBeamCrashExample --repo-type dataset \
+    --include "*.d3plot*" --include "*_0000.rad" \
+    --local-dir datasets/BumperBeamCrashExample
+python utils/remesh_pole.py --out-dir datasets/BumperBeamCrashExample_remeshed/RAW_DATA
+python -m dataset_preprocessor.export --config examples/bumper_beam/export.toml
+python train/train.py --config examples/bumper_beam/train.toml
+python predict/rollout.py --config examples/bumper_beam/rollout.toml
+```
+
+The configs in `examples/bumper_beam/` hold the settings of the run above; the rollout
+evaluates it on the test split and renders the animation of the run at the median. The
+[tutorial](../getting-started/bumper-beam.md) explains each step on the
+[design of experiments](bumper-beam-doe.md) of the same model.
+
+Trained and rolled out with the development state of v1.1.0; the rollout of the current version
+gives the same values.
+
+[pdf-iparraguirre2026]: https://arxiv.org/pdf/2601.23177

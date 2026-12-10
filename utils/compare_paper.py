@@ -89,8 +89,8 @@ CRITERIA_NAMES = {"val_loss": "val loss", "rollout_mse": "rollout MSE (normalize
 
 PAPER_SOURCE = ("MGN-T: Iparraguirre et al., arXiv:2601.23177v4, Tab. 3 (p. 7); "
                 "MGN: Pfaff et al., ICLR 2021, Tab. 1 (p. 7); deforming_plate")
-# MGN-T paper v4, Table 3 (p. 7; Table 5 in v3), MGN-T: (value, standard error over
-# the test trajectories) in SI units (q in m, stress in Pa, R-RMSE as a fraction).
+# MGN-T paper v4, Table 3 (p. 7; Table 5 in v3), MGN-T: (value, ± of the table) in SI
+# units (q in m, stress in Pa, R-RMSE as a fraction).
 PAPER_MGN_T = {
     "q_rmse_1": (0.10e-3, 0.005e-3), "q_rmse_all": (3.16e-3, 0.25e-3),
     "stress_rmse_1": (3.87e3, 0.17e3), "stress_rmse_all": (5.83e3, 0.34e3),
@@ -111,11 +111,12 @@ PAPER_CONDITIONS = {
     "Rollout": "400 steps, stride 1",
     "Nodes per mesh": "1,271 on average (Pfaff et al., Tab. 1)",
     "Parameters": "MGN-T 0.5 M, MGN 2.0 M (Tab. 2)",
-    "Contact edges": "MGN-T: contact and self-contact (self_contact_aware, v4); "
+    "Contact edges": "MGN-T: contact and self-contact within a radius (v4); "
                      "MGN: all pairs within r_W (all, Pfaff et al.)",
     "Training": "MGN-T: 25 epochs, batch 32, cosine LR 1e-4 → 1e-6 (Sec. 5.1)",
-    "Spread (±)": "standard error over the test trajectories",
+    "Spread (±)": "± of Tab. 3",
 }
+OWN_SPREAD = "standard error over the test trajectories"
 
 # ── metrics and display units ────────────────────────────────────────────────
 
@@ -347,7 +348,7 @@ def _figure_header(fig, title: str, subtitle: str) -> float:
 
 def plot_bar_panels(entries: List[Entry], metrics, title: str, subtitle: str,
                     path: Path) -> None:
-    """2 x 2 horizontal bars, one panel per metric; ± = standard error."""
+    """2 x 2 horizontal bars, one panel per metric; whiskers: ± of the entries."""
     rows = len(entries)
     fig, axes = plt.subplots(2, 2, figsize=(14, 2.6 + 0.95 * rows), sharey=True,
                              facecolor=SURFACE)
@@ -635,7 +636,7 @@ def condition_rows(own: List[Entry]) -> Tuple[List[str], List[List[str]]]:
     rows = []
     for key in keys:
         paper = PAPER_CONDITIONS.get(key, "–")
-        own_values = [s.get(key, "as in the paper" if key == "Spread (±)" else "–")
+        own_values = [s.get(key, OWN_SPREAD if key == "Spread (±)" else "–")
                       for s in summaries]
         rows.append([key, paper] + own_values)
     return columns, rows
@@ -761,7 +762,8 @@ def main(argv=None) -> int:
         "q = node position, σ = von Mises stress. RMSE-1: one step from the ground-truth "
         "state; RMSE-all: whole rollout; R-RMSE: RMSE divided by the infinity norm of the "
         "trajectory. Averaged over all nodes, components, steps and trajectories; "
-        "± = standard error over the trajectories.",
+        "± = standard error over the trajectories (own rollouts and MGN); MGN-T: the ± of its "
+        "Tab. 3.",
         "",
         markdown_table(metric_columns, metric_rows(entries)),
         "",

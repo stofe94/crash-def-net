@@ -6,7 +6,7 @@
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 ![Python 3.10–3.12](https://img.shields.io/badge/python-3.10%E2%80%933.12-blue.svg)
 ![PyTorch + PyG](https://img.shields.io/badge/PyTorch-PyG-ee4c2c.svg)
-![Version 1.1.0](https://img.shields.io/badge/version-1.1.0-lightgrey.svg)
+![Version 1.2.0](https://img.shields.io/badge/version-1.2.0-lightgrey.svg)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.23575635.svg)](https://doi.org/10.5281/zenodo.23575635)
 
 <!-- --8<-- [start:what-is] -->
@@ -40,7 +40,7 @@ Mises stress.*
   ([why autoregressive](https://stofe94.github.io/crash-def-net/concepts/overview/#why-autoregressive)).
 - **Complete workflow.** From raw simulation data through training and rollout to evaluation
   against published results ([overview](https://stofe94.github.io/crash-def-net/concepts/overview/)).
-- **New architectures, compared fairly.** In a lean core of about 6,100 lines of Python, a new
+- **New architectures, compared fairly.** In a lean core of about 7,000 lines of Python, a new
   architecture is one file and a few lines of config, compared under a fixed protocol with
   the included MeshGraphNets and MGN-T
   ([adding an architecture](https://stofe94.github.io/crash-def-net/guides/adding-an-architecture/)).
@@ -54,12 +54,15 @@ If you use CrashDefNet, please cite it (see [CITATION.cff](https://github.com/st
 covers all versions; [Zenodo](https://doi.org/10.5281/zenodo.23575635) also lists the
 DOI of every single release.
 
+The method and the results on the bumper beam design of experiments are described in the preprint
+[CrashDefNet: Autoregressive Crash Prediction on Finite Element Meshes with Contact and Material State in the Loop](https://doi.org/10.5281/zenodo.25070424) (Zenodo, 2026).
+
 ```bibtex
 @software{stocker_crashdefnet_2026,
   author  = {Stocker, Felix},
   title   = {CrashDefNet: Graph Neural Network Surrogates for Crash Simulation},
   year    = {2026},
-  version = {1.1.0},
+  version = {1.2.0},
   doi     = {10.5281/zenodo.23575635},
   url     = {https://github.com/stofe94/crash-def-net}
 }

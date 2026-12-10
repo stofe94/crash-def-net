@@ -67,7 +67,7 @@ EQUAL_TOLERANCE = 1e-3
 
 # Settings of the machine and the bookkeeping, without influence on the result.
 MACHINE_FIELDS = {"data_dir", "num_dataloader_workers", "lazy_loading", "cache_frames",
-                  "static_cache_mb", "micro_batch_size", "device", "checkpoint_dir", "save_every", "log_every",
+                  "static_cache_mb", "micro_batch_size", "activation_checkpointing", "subgraph_nodes", "device", "checkpoint_dir", "save_every", "log_every",
                   "resume", "config_file", "config_file_sha256", "config_overrides"}
 # Parameters of an architecture: the fields of the sections [model.<architecture>].
 ARCHITECTURE_FIELDS = {field for key, field in TOML_KEYS.items()

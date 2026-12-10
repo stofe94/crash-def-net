@@ -28,7 +28,7 @@ target_fields          = ["stress"]    # result fields, besides the velocity
 [model]
 architecture    = "mgn_t"        # "mgn_t" (MeshGraphNet-Transformer) or "meshgraphnets"
 residual_target = false          # true: predict the change w.r.t. *_prev (needs --history 1)
-world_edges     = "self_contact_aware"   # contact between bodies and self-contact (MGN-T paper v4);
+world_edges     = "self_contact_aware"   # contact between bodies and self-contact;
                                         # "all" (MeshGraphNets paper) | "contact" (docs/concepts/graphs.md)
 world_edge_exclude_distance = 2.0   # self_contact_aware: pairs with a path through the mesh
                                     # shorter than this x contact radius get none

@@ -12,7 +12,7 @@ so export, training and rollout see identical graphs.
 
 ## Graph per time step t
 
-The base features follow MeshGraphNets (Pfaff et al., 2021, App. A.1); the dimensions in the
+The base features follow MeshGraphNets ([Pfaff et al., 2021][pdf-pfaff2021], App. A.1); the dimensions in the
 table are those of the [benchmark](#the-benchmark), and crash data add
 [columns](#general-meshes-and-run-parameters):
 
@@ -50,7 +50,7 @@ can be compared on the same dataset:
 
 | `world_edges` | Pairs within r_W that get a world edge |
 |---|---|
-| `"all"` (default, as in MeshGraphNets) | all pairs that are not mesh neighbours (Pfaff et al. 2021, Sec. 3.1 on p. 4) |
+| `"all"` (default, as in MeshGraphNets) | all pairs that are not mesh neighbours ([Pfaff et al. 2021][pdf-pfaff2021], Sec. 3.1 on p. 4) |
 | `"contact"` | only pairs of different bodies (connected parts of the mesh) |
 | `"self_contact_aware"` | pairs not connected through the material: contact between bodies plus self-contact, without the near neighbours inside a body. Connected: the shortest path along the mesh edges of the rest state is shorter than `world_edge_exclude_distance` × r_W (default 2) |
 
@@ -71,10 +71,12 @@ few percent the actual contact. The actuator acts on the plate only through worl
   `self_contact_aware`; the published results of the MeshGraphNets paper, with `all`, are
   the original reference ([baselines](../guides/comparison-protocol.md#baselines)).
 
-Bodies and excluded pairs are computed once per mesh (the path rule per rest geometry)
-and stored in every sample, so position noise and rollout rebuild the same variant; the
-rollout takes the variant from the checkpoint. The normalizer statistics of the world
-edges come from the export (all pairs) and serve every variant.
+Bodies and excluded pairs are computed once per mesh (the path rule per rest geometry). The
+bodies travel with every sample; the excluded pairs stay on the device of training and
+rollout ([loading during training](scaling.md#loading-during-training)). Position noise and
+rollout thus rebuild the same variant; the rollout takes the variant from the checkpoint.
+The normalizer statistics of the world edges come from the export (all pairs) and serve
+every variant.
 
 ### Components and contact rules
 
@@ -192,9 +194,10 @@ rollout pick it up automatically.
 
 ## The benchmark
 
-DeepMind's `deforming_plate` (Pfaff et al., 2021) contains finite element simulations in
-which an actuator impacts and deforms a hyperelastic plate: a simplified crash scenario
-with contact and large deformations. Each trajectory has its own geometry and tetrahedral
+DeepMind's `deforming_plate` ([Pfaff et al., 2021][pdf-pfaff2021]) contains finite element simulations in
+which a kinematic actuator deforms a hyperelastic plate, quasi-static; for CrashDefNet, with
+contact between actuator and plate and large deformations, it is a simplified stand-in for a
+crash. Each trajectory has its own geometry and tetrahedral
 mesh (~800–1,900 nodes in `test.tfrecord`) and 400 time steps: the actuator presses in
 until step 360, then pulls back, and the plate springs back.
 
@@ -224,3 +227,5 @@ and is not part of this repository; it is downloaded directly from DeepMind (see
 [installation](../getting-started/installation.md#raw-data)). DeepMind states no explicit
 license for the datasets (the Apache 2.0 license of that repository covers its code), so
 the terms of the source apply, in particular for commercial use.
+
+[pdf-pfaff2021]: https://arxiv.org/pdf/2010.03409

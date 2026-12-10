@@ -333,7 +333,8 @@ class TrajectoryDataset(Dataset):
         Lazy mode: keep the last N frames per process (LRU); 0 = no cache.
     static_cache_mb : float
         Lazy mode: keep the static graph data of recently used trajectories and
-        meshes up to this size per process (LRU).
+        meshes up to this size per process (LRU). With ``exclusion_on_device`` also the
+        budget of the exclusion lists kept on the device (in either mode).
     world_edges : str
         World edge variant, one of ``WORLD_EDGE_MODES`` (``"all"``: paper).
     world_edge_exclude_distance : float
@@ -345,6 +346,12 @@ class TrajectoryDataset(Dataset):
     build_world_edges : bool
         False: samples come without ``world_edge_index`` / ``world_edge_attr``;
         ``graph_features.add_world_edges`` adds them later (e.g. on the GPU).
+    exclusion_on_device : bool
+        ``self_contact_aware``: samples carry only ``world_exclude_ref``, the index of
+        their trajectory, instead of the exclusion list, and come without world edges;
+        ``to_device`` attaches the list on the device. It is computed there once per rest
+        geometry, in the process that calls ``to_device``, and kept on the host and on the
+        device, so DataLoader workers neither compute nor send it.
     """
 
     def __init__(self, db_path, split: str, normalizer: Optional[Normalizer] = None,
@@ -354,6 +361,7 @@ class TrajectoryDataset(Dataset):
                  world_edge_exclude_hops: Optional[int] = None,
                  static_cache_mb: float = DEFAULT_STATIC_CACHE_MB,
                  build_world_edges: bool = True,
+                 exclusion_on_device: bool = False,
                  features: FeatureSelection = ALL_FEATURES,
                  start_frame: Optional[int] = None, end_frame: Optional[int] = None):
         super().__init__()
@@ -373,7 +381,10 @@ class TrajectoryDataset(Dataset):
         self._world_selection_by_rest = (world_edges == "self_contact_aware"
                                          and world_edge_exclude_hops is None)
         self.static_cache_bytes = int(float(static_cache_mb) * 2 ** 20) if lazy else None
-        self.build_world_edges = build_world_edges
+        self.exclusion_on_device = exclusion_on_device and world_edges == "self_contact_aware"
+        # World edges need the exclusion list, which then exists only on the device.
+        self.build_world_edges = build_world_edges and not self.exclusion_on_device
+        self._device_cache_bytes = int(float(static_cache_mb) * 2 ** 20)
         self.features = features
         self.unused_features: List[str] = []   # of the export, left out by the selection
         self.normalizer = normalizer or load_statistics(Path(self.db_path).parent, features)
@@ -382,6 +393,7 @@ class TrajectoryDataset(Dataset):
         self._connection: Optional[sqlite3.Connection] = None
         self._frame_cache: OrderedDict = OrderedDict()
         self._static = _StaticCache(self.static_cache_bytes)
+        self._device_exclusions = _StaticCache(self._device_cache_bytes)
 
         info, self.trajectories = self._load(split)
         # Layout fixed at export time (DBs from before --history: paper layout).
@@ -472,6 +484,9 @@ class TrajectoryDataset(Dataset):
     def sample(self, idx: int, world_edges: bool = True) -> Data:
         """Sample ``idx``; ``world_edges=False`` leaves out the contact search
         (no ``world_edge_index`` / ``world_edge_attr``, see ``add_world_edges``)."""
+        if world_edges and self.exclusion_on_device:
+            raise ValueError("with exclusion_on_device the world edges are built on the "
+                             "device, after to_device")
         k, step = self.samples[idx]
         info = self.trajectories[k]
         mesh = self._mesh(info)
@@ -522,6 +537,8 @@ class TrajectoryDataset(Dataset):
         if world_edges:
             data.world_edge_index = world_edge_index
             data.world_edge_attr = (world_edge_attr - self._world_mean) / self._world_std
+        if self.exclusion_on_device:
+            data.world_exclude_ref = k   # to_device attaches the exclusion list
         if self.field_gaps:
             data.target_given = ~torch.isnan(targets)   # (N, T); no loss, no metric elsewhere
         if self.globals_per_graph:
@@ -556,6 +573,7 @@ class TrajectoryDataset(Dataset):
         state = self.__dict__.copy()
         state["_connection"] = None
         state["_frame_cache"] = OrderedDict()
+        state["_device_exclusions"] = _StaticCache(self._device_cache_bytes)
         if self.lazy:
             state["_static"] = _StaticCache(self.static_cache_bytes)
         return state
@@ -669,12 +687,60 @@ class TrajectoryDataset(Dataset):
     def _world_selection(self, mesh: _Mesh, traj: _Trajectory) -> Dict[str, torch.Tensor]:
         """Attributes of the world edge variant: of the mesh, or with the path rule of
         ``self_contact_aware`` and mesh edges of other lengths than at the mesh's
-        ``rest_pos`` of the rest geometry (shared by runs with equal geometry)."""
+        ``rest_pos`` of the rest geometry (shared by runs with equal geometry). With
+        ``exclusion_on_device`` none: ``to_device`` attaches the list."""
+        if self.exclusion_on_device:
+            return {}
         if traj.rest_key is None:
             return mesh.world_selection
         return self._static.get(traj.rest_key, lambda: world_edge_selection(
             self.world_edges, mesh.edge_index, traj.num_nodes, mesh_pos=traj.mesh_pos,
             exclude_length=self.world_edge_exclude_distance * self.contact_radius))
+
+    # ── exclusion lists on the device ──────────────────────────────────────
+
+    def to_device(self, data, device):
+        """``data``, a sample or a batch of this dataset, on ``device``. With
+        ``exclusion_on_device`` its graphs get their exclusion lists there (as
+        ``world_exclude_index``, offset per graph as PyG collates an index): read from
+        the device cache, computed once per rest geometry. The references are read
+        before the transfer, so that no value has to come back from the device."""
+        refs = getattr(data, "world_exclude_ref", None)
+        if refs is not None:
+            refs = refs.tolist() if torch.is_tensor(refs) else [refs]
+        data = data.to(device)
+        if refs:
+            device = torch.device(device)
+            lists = [self._device_exclusion(k, device) for k in refs]
+            if len(lists) > 1:   # the node offset of every graph, kept on the device
+                lists = [pairs + data.ptr[g] for g, pairs in enumerate(lists)]
+            data.world_exclude_index = lists[0] if len(lists) == 1 else torch.cat(lists, 1)
+        return data
+
+    def _device_exclusion(self, k: int, device: torch.device) -> torch.Tensor:
+        """Exclusion list of trajectory ``k`` on ``device``: from the device cache (budget
+        ``static_cache_mb``), else from the host cache, else computed on ``device`` for
+        the rest geometry that defines it (the mesh's or the trajectory's own)."""
+        info = self.trajectories[k]
+        mesh = self._mesh(info)
+        traj = self._trajectory(info, mesh)
+        key = info.mesh_key if traj.rest_key is None else traj.rest_key
+        rest = mesh.rest_pos if traj.rest_key is None else traj.mesh_pos
+
+        def compute() -> Dict[str, torch.Tensor]:
+            pairs = world_edge_selection(
+                self.world_edges, mesh.edge_index.to(device), info.num_nodes,
+                self.world_edge_exclude_hops,
+                mesh_pos=None if rest is None else rest.to(device),
+                exclude_length=self.world_edge_exclude_distance * self.contact_radius
+            )["world_exclude_index"]
+            return {"world_exclude_index": pairs.cpu()}
+
+        def from_host() -> Dict[str, torch.Tensor]:
+            host = self._static.get(("exclusion", key), compute)["world_exclude_index"]
+            return {"world_exclude_index": host.to(device)}
+
+        return self._device_exclusions.get((str(device), key), from_host)["world_exclude_index"]
 
     def _read_trajectory(self, conn: sqlite3.Connection, info: _TrajectoryInfo,
                          mesh: _Mesh) -> _Trajectory:
@@ -749,10 +815,10 @@ class TrajectoryDataset(Dataset):
                 (key,)).fetchone()[0], np.float32, (info.num_nodes, 3))
         return _Mesh(
             edge_index=edge_index,
-            world_selection=world_edge_selection(
+            world_selection=({} if self.exclusion_on_device else world_edge_selection(
                 self.world_edges, edge_index, info.num_nodes, self.world_edge_exclude_hops,
                 mesh_pos=rest_pos,
-                exclude_length=self.world_edge_exclude_distance * self.contact_radius),
+                exclude_length=self.world_edge_exclude_distance * self.contact_radius)),
             cells=(torch.from_numpy(cells.astype(np.int64))
                    if self.with_cells and cells is not None else None),
             cell_types=(None if cell_types is None or not self.with_cells
@@ -936,12 +1002,19 @@ class RolloutWindowSampler(Sampler):
     sample lies in exactly one window per epoch and, over the epochs, at every position
     in it; the windows come in random order. ``len`` is the largest number of windows a
     phase can give (the progress of an epoch never passes 100 %).
+
+    With ``num_replicas`` data-parallel processes, every process draws the same windows from
+    ``seed`` and the epoch (``set_epoch``), pads them to a multiple of ``num_replicas`` by
+    repeating the first ones, and takes every ``num_replicas``-th from ``rank`` on: equally
+    many each, as the processes meet at every optimizer step.
     """
 
-    def __init__(self, dataset: TrajectoryDataset, steps: int):
+    def __init__(self, dataset: TrajectoryDataset, steps: int, num_replicas: int = 1,
+                 rank: int = 0, seed: int = 0):
         if steps < 1:
             raise ValueError(f"steps must be >= 1, got {steps}")
         self.steps = steps
+        self.num_replicas, self.rank, self.seed, self.epoch = num_replicas, rank, seed, 0
         # Consecutive samples of one trajectory: (index of the first, number of samples).
         self.runs: List[Tuple[int, int]] = []
         start = 0
@@ -951,6 +1024,10 @@ class RolloutWindowSampler(Sampler):
                 start = idx
         self._len = sum(max(len(self._cuts(count, phase)) + 1 for phase in range(steps))
                         for _, count in self.runs)
+        self._len = -(-self._len // num_replicas)   # per process
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = epoch
 
     def _cuts(self, count: int, phase: int) -> range:
         """Positions in a run of ``count`` samples where a new window begins."""
@@ -960,8 +1037,10 @@ class RolloutWindowSampler(Sampler):
         return self._len
 
     def __iter__(self):
-        generator = torch.Generator()   # seeded from the global generator, as RandomSampler
-        generator.manual_seed(int(torch.empty((), dtype=torch.int64).random_().item()))
+        generator = torch.Generator()   # seeded from the global generator, as RandomSampler,
+        generator.manual_seed(          # or, shared by the processes, from seed and epoch
+            int(torch.empty((), dtype=torch.int64).random_().item())
+            if self.num_replicas == 1 else self.seed + self.epoch)
         phases = torch.randint(self.steps, (len(self.runs),), generator=generator).tolist()
         windows = []
         for (start, count), phase in zip(self.runs, phases):
@@ -969,7 +1048,12 @@ class RolloutWindowSampler(Sampler):
             windows += [(start + end - 1, end - begin)
                         for begin, end in zip(bounds[:-1], bounds[1:])]
         order = torch.randperm(len(windows), generator=generator).tolist()
-        return iter([windows[i] for i in order])
+        windows = [windows[i] for i in order]
+        if self.num_replicas > 1 and windows:
+            extra = -len(windows) % self.num_replicas
+            windows += (windows * (extra // len(windows) + 1))[:extra]
+            windows = windows[self.rank::self.num_replicas]
+        return iter(windows)
 
 
 def collate_with_predecessor(items) -> Tuple[Batch, List[Batch]]:

@@ -37,7 +37,7 @@ Simulation output often holds more than a training needs: display models, auxili
 sections. A config file defines the dataset before it is generated: which components it
 holds, what each of them is, and which features it has. Only what it lists goes in. It works
 for LS-DYNA, OpenRadioss and VTK raw data. A runnable example on real crash data:
-[`examples/bumper_beam/export.toml`](https://github.com/stofe94/crash-def-net/blob/main/examples/bumper_beam/export.toml)
+[`examples/bumper_beam_doe/export.toml`](https://github.com/stofe94/crash-def-net/blob/main/examples/bumper_beam_doe/export.toml)
 ([tutorial](../getting-started/bumper-beam.md#3-dataset)).
 
 ```bash
@@ -148,15 +148,15 @@ records them as `length_unit` / `stress_unit` when they are not m and Pa.
 - **In the units of the data:** the stored values, the model inputs and targets, the
   contact radius (`--contact-radius`), the position noise of the training
   (`world_noise_std`) and the `.vtu` files of a rollout. Choose the noise for the motion
-  per frame of the data: the value of the MeshGraphNets paper, 3e-3 m, is too large for a
+  per frame of the data: the value of the [MeshGraphNets paper][pdf-pfaff2021], 3e-3 m, is too large for a
   crash run whose nodes move a few mm per frame.
 - **In SI:** the metrics of the rollout and of the test evaluation (positions and
   velocities in m, the stresses in Pa: the von Mises stress and the result fields
   `mean_stress` and `bending_stress`), so that they read alike for every dataset. Other
   result fields, e.g. the plastic strain, keep the units of the data.
 - **Shown** in the logs, the reports of [evaluation and data exploration](evaluation.md)
-  and the animation: lengths in mm, the stress in kPa for data in Pa or kPa, as in the
-  tables of the MGN-T paper, else in the unit of the data, e.g. MPa.
+  and the animation: lengths in mm, the stress in kPa for data in Pa or kPa, else in
+  the unit of the data, e.g. MPa.
 
 ## Large and interrupted exports
 
@@ -170,6 +170,10 @@ on the number of runs nor on their length (~0.5 GB for `deforming_plate`).
 - **Thin out the contact search** of the edge statistics with `--edge-stats-stride k`:
   only every k-th sample of a trajectory enters them. This is the most expensive part of
   an export of large meshes.
+- **Statistics in parallel** with `--workers N`: N processes compute the statistics of the
+  train runs, which they read a second time, while the export reads and writes the runs in
+  their order; the result is the same. The gain depends on the machine: the contact search
+  already uses several cores in one process, so the processes compete for them.
 - **Block size:** d3plot and VTK runs are read in blocks of about `--block-mb` MB
   (default 1024), so a run need not fit into memory.
 - **Shared meshes:** runs on the same mesh, such as the runs of a design study, store it
@@ -208,3 +212,5 @@ trajectories of `test.tfrecord`, 40 frames each at stride 10, into
 - [Train a model](training.md) on the new dataset (`[data] data_dir` or `--data-dir`).
 - [Explore the dataset](explore-data.md): how far val and test lie from what the training
   sees.
+
+[pdf-pfaff2021]: https://arxiv.org/pdf/2010.03409

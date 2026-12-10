@@ -64,7 +64,7 @@ import torch
 import torch.nn as nn
 from torch.optim.lr_scheduler import CosineAnnealingLR, LambdaLR, ReduceLROnPlateau
 from torch.utils.checkpoint import checkpoint
-from torch.utils.data import DataLoader, Subset
+from torch.utils.data import DataLoader, DistributedSampler, Subset
 from torch_geometric.data import Batch
 from tqdm import tqdm
 
@@ -87,7 +87,8 @@ from dataset_preprocessor.graph_features import (
     free_node_mask,
     prev_to_target_columns,
 )
-from models.meshgraphnets import MeshGraphNets, count_parameters
+from models.meshgraphnets import MeshGraphNets, count_parameters, set_activation_checkpointing
+from models.partition import set_subgraph_nodes
 from train.config import TrainingConfig
 from train.early_stopping import ROLLOUT_CRITERIA, EarlyStopping
 from utils.normalizer import Normalizer
@@ -104,6 +105,9 @@ PROGRESS_EVERY = 100
 # fixed share of an epoch instead of growing with the val split.
 TRAIN_EVAL_SHARE = 0.05
 TRAIN_EVAL_MIN_SAMPLES = 200
+# Data-parallel runs: how long the other processes wait for process 0, which validates,
+# selects and saves alone (a rollout validation of large meshes can take an hour).
+PROCESS_TIMEOUT_HOURS = 6
 
 LOSS_FUNCTIONS = {
     "mse": nn.MSELoss,
@@ -117,10 +121,25 @@ LOSS_FUNCTIONS = {
 # Data and model
 # ─────────────────────────────────────────────────────────────────────────────
 
+def base_dataset(dataset):
+    """The ``TrajectoryDataset`` behind a loader's dataset (``Subset``,
+    ``PredecessorPairDataset``); whatever else it is, as it is."""
+    while isinstance(dataset, (Subset, PredecessorPairDataset)):
+        dataset = dataset.dataset if isinstance(dataset, Subset) else dataset.base
+    return dataset
+
+
 def train_eval_indices(num_samples: int) -> List[int]:
     """Train samples for the loss without noise: evenly spread over the split."""
     count = min(num_samples, max(TRAIN_EVAL_MIN_SAMPLES, round(TRAIN_EVAL_SHARE * num_samples)))
     return sorted({round(i * (num_samples - 1) / max(count - 1, 1)) for i in range(count)})
+
+
+def _share_through_files(worker_id: int) -> None:
+    """Start of a DataLoader worker: its batches go to the main process through files in
+    shared memory, as set there (``create_dataloaders``); a spawned worker starts with the
+    default."""
+    torch.multiprocessing.set_sharing_strategy("file_system")
 
 
 def create_dataloaders(config: TrainingConfig, normalizer: Normalizer
@@ -146,10 +165,16 @@ def create_dataloaders(config: TrainingConfig, normalizer: Normalizer
     # device (displace_nodes), with rollout training every step after the first of a
     # window: the contact search in the loader would be wasted.
     world_edges_in_loader = config.world_noise_std <= 0 and not config.rollout_training
-    train_set = TrajectoryDataset(db_path, "train", normalizer,
-                                      build_world_edges=world_edges_in_loader, **loading)
-    val_set = TrajectoryDataset(db_path, "val", normalizer, **loading)
-    test_set = TrajectoryDataset(db_path, "test", normalizer, **loading)
+    # self_contact_aware: the exclusion lists are computed once and stay on the device
+    # (TrajectoryDataset.to_device); the samples carry a reference, the world edges are
+    # built on the device in every split.
+    on_device = config.world_edges == "self_contact_aware"
+    train_set = TrajectoryDataset(db_path, "train", normalizer, exclusion_on_device=on_device,
+                                  build_world_edges=world_edges_in_loader, **loading)
+    val_set = TrajectoryDataset(db_path, "val", normalizer, exclusion_on_device=on_device,
+                                **loading)
+    test_set = TrajectoryDataset(db_path, "test", normalizer, exclusion_on_device=on_device,
+                                 **loading)
     mode = (f"lazy, cache {config.cache_frames} frames and {config.static_cache_mb:g} MB "
             "of static data per worker" if config.lazy_loading else "in memory")
     world = config.world_edges
@@ -157,7 +182,9 @@ def create_dataloaders(config: TrainingConfig, normalizer: Normalizer
         world += f", > {config.world_edge_exclude_hops} hops"
     elif world == "self_contact_aware":
         world += f", path through the mesh >= {config.world_edge_exclude_distance:g} r_W"
-    if not world_edges_in_loader:
+    if on_device:
+        world += f"; built on {config.device}, exclusion lists kept there"
+    elif not world_edges_in_loader:
         world += f"; train: built on {config.device}"
     logger.info(f"Data: {db_path} — train {len(train_set)}, val {len(val_set)}, "
                 f"test {len(test_set)} samples (history {train_set.history}, {mode}, "
@@ -171,8 +198,10 @@ def create_dataloaders(config: TrainingConfig, normalizer: Normalizer
 
     train_collate = Batch.from_data_list
     sampler = None
+    rank, world = processes()   # several with torchrun: each takes its share of the split
     if config.rollout_training:
-        sampler = RolloutWindowSampler(train_set, config.rollout_training_steps)
+        sampler = RolloutWindowSampler(train_set, config.rollout_training_steps,
+                                       num_replicas=world, rank=rank, seed=config.seed)
         train_set = PredecessorPairDataset(train_set, config.rollout_training_steps - 1)
         train_collate = collate_with_predecessor
     elif config.scheduled_sampling:
@@ -181,15 +210,22 @@ def create_dataloaders(config: TrainingConfig, normalizer: Normalizer
 
     workers = config.num_dataloader_workers
     if workers > 0:
-        # Workers receive the dataset's tensors through shared memory. By default
-        # every shared tensor keeps a file descriptor open in the main process, and
-        # splits of a few hundred trajectories exceed the usual limit of 1,024.
+        # Tensors pass through shared memory: the dataset's to the workers, the batches
+        # back. By default every shared tensor keeps a file descriptor open in the
+        # receiving process, and splits of a few hundred trajectories, or the
+        # micro-batches one optimizer step holds, exceed the usual limit of 1,024. Files
+        # instead, here and in every worker (_share_through_files).
         torch.multiprocessing.set_sharing_strategy("file_system")
     common = dict(batch_size=config.batch_size, pin_memory=config.device == "cuda")
-    # Train: micro-batches, accumulated to batch_size per optimizer step.
-    train_batch_size = config.micro_batch_size or config.batch_size
+    # Train: micro-batches, accumulated to batch_size per optimizer step; with several
+    # processes each takes its share of every step.
+    train_batch_size, _ = config.local_batch(world)
+    if world > 1 and sampler is None:
+        sampler = DistributedSampler(train_set, num_replicas=world, rank=rank, shuffle=True,
+                                     seed=config.seed)
     parallel = dict(num_workers=workers, persistent_workers=workers > 0,
-                    multiprocessing_context="spawn" if workers > 0 else None)
+                    multiprocessing_context="spawn" if workers > 0 else None,
+                    worker_init_fn=_share_through_files if workers > 0 else None)
     train_loader = DataLoader(train_set, shuffle=sampler is None, sampler=sampler,
                               collate_fn=train_collate,
                               **{**common, "batch_size": train_batch_size}, **parallel)
@@ -264,6 +300,7 @@ class TrainedModel:
     epoch: int
     device: torch.device
     normalizer_source: str = "checkpoint"   # or the normalizer.json it was read from
+    code_version: Optional[Dict] = None      # git state of the training code (older: None)
 
 
 def checkpoint_normalizer(checkpoint: Dict, data_dir, source: str = "checkpoint",
@@ -308,8 +345,9 @@ def load_trained_model(checkpoint_path: str, device: str = "auto",
     model = create_model(config, metadata)
     model.load_state_dict(checkpoint["model_state_dict"])
     model.to(device).eval()
+    set_subgraph_nodes(model, config.subgraph_nodes)
     return TrainedModel(model, config, metadata, normalizer, checkpoint["epoch"], device,
-                        source)
+                        source, checkpoint.get("code_version"))
 
 
 def describe_config_source(config: TrainingConfig) -> str:
@@ -331,6 +369,43 @@ def describe_machine(device: torch.device) -> str:
         machine = f"{cpu.group(1).strip() if cpu else 'CPU'}, {os.cpu_count()} threads"
     ram = re.search(r"^MemTotal:\s+(\d+) kB", _read("/proc/meminfo"), re.M)
     return machine + (f"; RAM {int(ram.group(1)) / 2 ** 20:.1f} GiB" if ram else "")
+
+
+def processes() -> Tuple[int, int]:
+    """(rank, number of processes) of a data-parallel run (``torchrun``), (0, 1) otherwise."""
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        return torch.distributed.get_rank(), torch.distributed.get_world_size()
+    return 0, 1
+
+
+def init_processes(device: str) -> Tuple[int, int]:
+    """Under ``torchrun`` (``WORLD_SIZE`` > 1): join the process group, one GPU per process
+    (``LOCAL_RANK``), NCCL on GPUs and gloo on CPUs (``device``); returns ``processes()``.
+    The timeout covers the evaluations, which process 0 runs while the others wait."""
+    world = int(os.environ.get("WORLD_SIZE", "1"))
+    if world <= 1:
+        return 0, 1
+    gpus = torch.device(device).type == "cuda"
+    if gpus:
+        local, visible = int(os.environ.get("LOCAL_WORLD_SIZE", world)), torch.cuda.device_count()
+        if local > visible:
+            raise ValueError(f"{local} processes on this machine, but {visible} GPU(s) visible: one "
+                             f"process per GPU (torchrun --nproc_per_node={visible})")
+        torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
+    torch.distributed.init_process_group("nccl" if gpus else "gloo",
+                                         timeout=timedelta(hours=PROCESS_TIMEOUT_HOURS))
+    return processes()
+
+
+def bf16_supported(device: torch.device) -> bool:
+    """Whether ``device`` computes in bfloat16: CPUs, AMD GPUs and NVIDIA GPUs from Ampere on;
+    older ones only emulate it. Data parallel: whether the devices of all processes do."""
+    supported = device.type != "cuda" or torch.cuda.is_bf16_supported(including_emulation=False)
+    if processes()[1] > 1:
+        everywhere = torch.tensor(int(supported), device=device)
+        torch.distributed.all_reduce(everywhere, op=torch.distributed.ReduceOp.MIN)
+        supported = bool(everywhere.item())
+    return supported
 
 
 def peak_memory(device: torch.device) -> Dict[str, float]:
@@ -439,7 +514,33 @@ class Trainer:
         self.normalizer = normalizer
         self.metadata = metadata
         self.device = torch.device(config.device)
+        # Data-parallel (torchrun): every process has its GPU and the same weights; process 0
+        # validates, selects, saves and logs, the others train and follow its decisions.
+        self.rank, self.world = processes()
+        self.is_main = self.rank == 0
+        if self.world > 1 and self.device.type == "cuda":
+            self.device = torch.device("cuda", torch.cuda.current_device())
+        if config.mixed_precision == "bf16" and not bf16_supported(self.device):
+            # The run continues without it and is recorded as it runs (config of the checkpoint).
+            config.mixed_precision, config.activation_checkpointing = "none", True
+            if self.is_main:
+                logger.warning(f"mixed_precision = \"bf16\": {describe_machine(self.device)} does not "
+                               "support bfloat16; the training runs in float32 with activation "
+                               "checkpointing instead, which needs more memory (does it not fit: a "
+                               "smaller micro_batch_size, then subgraph_nodes)")
         self.model = model.to(self.device)
+        if self.world > 1:
+            for tensor in self.model.state_dict().values():
+                torch.distributed.broadcast(tensor, 0)
+        if not set_activation_checkpointing(self.model, config.activation_checkpointing) \
+                and config.activation_checkpointing:
+            logger.warning(f"activation_checkpointing: the model {type(model).__name__} does not "
+                           "support it (attribute activation_checkpointing); it trains without")
+        if not set_subgraph_nodes(self.model, config.subgraph_nodes) and config.subgraph_nodes:
+            raise ValueError(f"subgraph_nodes: the model {type(model).__name__} does not support "
+                             "subgraphs (models/partition.py)")
+        self._bf16 = config.mixed_precision == "bf16"
+        self._train_set = None   # set by train_epoch from its loader
 
         # Feature layout of the dataset (the export and the feature selection of the config).
         self.node_names: List[str] = metadata["node_feature_names"]
@@ -484,10 +585,13 @@ class Trainer:
                                        min_epochs=config.early_stopping_min_epochs,
                                        stop=config.early_stopping)
 
-        self.rollout_runner = self._new_rollout_runner() if config.rollout_validation else None
+        self.rollout_runner = (self._new_rollout_runner()
+                               if config.rollout_validation and self.is_main else None)
         self._last_rollout_metrics: Optional[Dict[str, float]] = None
 
         self.history: List[Dict] = []
+        from predict.rollout import git_state  # lazy: rollout imports the trainer
+        self.code_version: Dict = git_state()           # stored in every checkpoint
         self.best_epoch: Optional[int] = None          # 1-based, of this run
         self._best_model_state: Optional[Dict] = None
 
@@ -496,6 +600,22 @@ class Trainer:
         # Weights of the evaluations the selection may still return to.
         self.candidates_dir = self.checkpoint_dir / "candidates"
         self.run_name = run_name or new_run_name()
+
+    def _follow(self, train_loader: DataLoader, start_epoch: int) -> None:
+        """A data-parallel process other than 0: trains every epoch and follows the decisions
+        of process 0, the learning rate on a plateau and the stop."""
+        for epoch in range(start_epoch, self.config.epochs):
+            self.train_epoch(train_loader, epoch)
+            decision = [None]
+            torch.distributed.broadcast_object_list(decision, 0)
+            plateau, stop = decision[0]
+            if isinstance(self.scheduler, ReduceLROnPlateau):
+                if plateau is not None:
+                    self.scheduler.step(plateau)
+            elif isinstance(self.scheduler, CosineAnnealingLR):
+                self.scheduler.step()
+            if stop:
+                break
 
     def _new_rollout_runner(self):
         from predict.rollout import RolloutRunner
@@ -541,7 +661,8 @@ class Trainer:
     def teacher_forcing_ratio(self, epoch: int) -> float:
         """Share of nodes that keep their ground-truth ``*_prev`` inputs.
 
-        Falls linearly from the start to the end ratio over the warmup epochs.
+        Falls linearly from the start to the end ratio over the warmup epochs; the first
+        epoch takes no predictions at all (``_train_batch``).
         """
         cfg = self.config
         if not cfg.scheduled_sampling:
@@ -586,7 +707,8 @@ class Trainer:
                     rows = prev_batch.has_predecessor & prev_batch.loss_mask
                     offset = self._feed_prediction(prev_batch, prediction, rows, offset)
                 prev_batch = self._with_world_edges(prev_batch)   # only where still missing
-                prediction = self.normalizer.denormalize(self.model(prev_batch), "target")
+                prediction = self.normalizer.denormalize(self._training_pass(prev_batch),
+                                                         "target")
         self.model.train(was_training)
 
         if chosen is not None:   # whole samples, so that their drift stays coherent
@@ -760,15 +882,18 @@ class Trainer:
         The loss stays on the device; it is read once per epoch.
         """
         self.model.train()
+        self._train_set = base_dataset(getattr(loader, "dataset", None))
+        if hasattr(getattr(loader, "sampler", None), "set_epoch"):   # shared by the processes
+            loader.sampler.set_epoch(epoch)
         total_loss = torch.zeros((), device=self.device)
         rollout_total = torch.zeros((), device=self.device)
         extra_totals = {name: torch.zeros((), device=self.device)
                         for name in self.extra_loss_weights}
         num_graphs = 0
-        steps = self.config.accumulation_steps
+        _, steps = self.config.local_batch(self.world)
         micro_batches = iter(loader)
         progress = tqdm(total=math.ceil(len(loader) / steps), desc=f"Epoch {epoch + 1}",
-                        leave=False)
+                        leave=False, disable=not self.is_main)
         while group := list(itertools.islice(micro_batches, steps)):
             self.optimizer.zero_grad()
             if self.config.rollout_training:
@@ -776,6 +901,7 @@ class Trainer:
                 rollout_total += step_rollout * graphs
             else:
                 step_loss, step_extra, graphs = self._one_step_training_step(group, epoch)
+            self._sum_gradients()
             torch.nn.utils.clip_grad_norm_(self.model.parameters(),
                                            max_norm=self.config.max_grad_norm)
             self.optimizer.step()
@@ -787,9 +913,14 @@ class Trainer:
                 extra_totals[name] += value * graphs
             num_graphs += graphs
             progress.update()
-            if progress.n % PROGRESS_EVERY == 0:   # reading the loss waits for the GPU
+            if progress.n % PROGRESS_EVERY == 0 and self.world == 1:   # waits for the GPU
                 progress.set_postfix(loss=f"{step_loss.item():.4f}")
         progress.close()
+        if self.world > 1:   # each process holds its part of every step's loss
+            totals = torch.stack([total_loss, rollout_total, *extra_totals.values()])
+            torch.distributed.all_reduce(totals)
+            total_loss, rollout_total = totals[0], totals[1]
+            extra_totals = dict(zip(extra_totals, totals[2:]))
         # The additional terms unweighted, per graph; the returned loss is that of the
         # targets alone, comparable to the val loss.
         self.last_extra_losses = {name: (value / max(num_graphs, 1)).item()
@@ -803,20 +934,49 @@ class Trainer:
         """Forward and backward passes over the micro-batches of one optimizer step:
         the loss, the additional terms and the number of graphs."""
         batches = [self._train_batch(item, epoch) for item in group]
-        count = sum(self._num_loss_terms(batch) for batch in batches)
+        count, graphs, parts = self._step_counts(
+            sum(self._num_loss_terms(batch) for batch in batches),
+            sum(batch.num_graphs for batch in batches), len(batches))
         step_loss = torch.zeros((), device=self.device)
         step_extra = {name: torch.zeros((), device=self.device)
                       for name in self.extra_loss_weights}
         for batch in batches:
-            prediction = self.model(batch)
+            prediction = self._training_pass(batch)
             node_loss = self._loss_sum(batch, prediction) / count
             loss = node_loss
             for name, value in self._extra_losses(batch, prediction).items():
-                loss = loss + self.extra_loss_weights[name] * value / len(batches)
-                step_extra[name] += value.detach() / len(batches)
+                loss = loss + self.extra_loss_weights[name] * value / parts
+                step_extra[name] += value.detach() / parts
             loss.backward()
             step_loss += node_loss.detach()
-        return step_loss, step_extra, sum(batch.num_graphs for batch in batches)
+        return step_loss, step_extra, graphs
+
+    def _step_counts(self, count: torch.Tensor, graphs: int, parts: int):
+        """Loss terms, graphs and micro-batches (or windows) of an optimizer step, over all
+        processes: each normalizes its loss by them, so that the summed gradients
+        (``_sum_gradients``) equal those of one process with the whole batch."""
+        if self.world == 1:
+            return count, graphs, parts
+        totals = torch.stack([torch.as_tensor(count, device=self.device, dtype=torch.float64),
+                              torch.tensor(float(graphs), device=self.device,
+                                           dtype=torch.float64)])
+        torch.distributed.all_reduce(totals)
+        return totals[0].to(torch.float32), totals[1], parts * self.world
+
+    def _sum_gradients(self) -> None:
+        """Data-parallel: the gradients of all processes summed, in one transfer."""
+        if self.world == 1:
+            return
+        params = [p for p in self.model.parameters() if p.requires_grad]
+        for p in params:
+            if p.grad is None:   # unused in this process's batches
+                p.grad = torch.zeros_like(p)
+        flat = torch.cat([p.grad.reshape(-1) for p in params])
+        torch.distributed.all_reduce(flat)
+        offset = 0
+        for p in params:
+            p.grad.copy_(flat[offset:offset + p.numel()].view_as(p))
+            offset += p.numel()
 
     def _rollout_training_step(self, group: List) -> Tuple[torch.Tensor,
                                                            Dict[str, torch.Tensor], int,
@@ -826,8 +986,10 @@ class Trainer:
         loss), the additional terms, the number of windows and the loss over all steps of
         the windows, the one optimized. Every term counts once, over all windows."""
         windows = [self._window(item) for item in group]
-        count = sum(self._num_loss_terms(step, nodes)
-                    for chain, valid in windows for step, nodes in zip(chain, valid))
+        count, graphs, parts = self._step_counts(
+            sum(self._num_loss_terms(step, nodes)
+                for chain, valid in windows for step, nodes in zip(chain, valid)),
+            sum(chain[-1].num_graphs for chain, _ in windows), len(windows))
         first_sum = torch.zeros((), device=self.device)
         first_terms = torch.zeros((), device=self.device)
         step_rollout = torch.zeros((), device=self.device)
@@ -837,14 +999,15 @@ class Trainer:
             loss_sum, first, terms, extra = self._window_loss(chain, valid)
             loss = loss_sum / count
             for name, value in extra.items():
-                loss = loss + self.extra_loss_weights[name] * value / len(windows)
-                step_extra[name] += value.detach() / len(windows)
+                loss = loss + self.extra_loss_weights[name] * value / parts
+                step_extra[name] += value.detach() / parts
             loss.backward()
             step_rollout += loss_sum.detach() / count
             first_sum += first
             first_terms += terms
-        windows_count = sum(chain[-1].num_graphs for chain, _ in windows)
-        return first_sum / first_terms.clamp(min=1), step_extra, windows_count, step_rollout
+        if self.world > 1:   # this process's part of the loss of all processes
+            torch.distributed.all_reduce(first_terms)
+        return first_sum / first_terms.clamp(min=1), step_extra, graphs, step_rollout
 
     def _window(self, item) -> Tuple[List, List[Optional[torch.Tensor]]]:
         """The batches of the windows of a micro-batch on the device, oldest first, and the
@@ -858,7 +1021,7 @@ class Trainer:
             if not bool(chain[-1].has_predecessor.any()):
                 break
             chain.append(prev_batch)
-        chain = [step.to(self.device) for step in reversed(chain)]
+        chain = [self._to_device(step, self._train_set) for step in reversed(chain)]
         return chain, [newer.has_predecessor for newer in chain[1:]] + [None]
 
     def _window_loss(self, chain: List, valid: List[Optional[torch.Tensor]]
@@ -895,10 +1058,11 @@ class Trainer:
             if cfg.stress_noise_std > 0 and self.stress_prev_column is not None:
                 self._apply_stress_noise(step, starts)
             offset = delta
-            if k < len(chain) - 1:   # activations recomputed in the backward pass
-                prediction = checkpoint(self.model, step, use_reentrant=False)
+            in_subgraphs = cfg.subgraph_nodes and step.x.shape[0] > cfg.subgraph_nodes
+            if k < len(chain) - 1 and not in_subgraphs:   # recomputed in the backward pass
+                prediction = checkpoint(self._training_pass, step, use_reentrant=False)
             else:
-                prediction = self.model(step)
+                prediction = self._training_pass(step)
             loss_sum = loss_sum + self._loss_sum(step, prediction, nodes)
             first_sum = first_sum + self._loss_sum(step, prediction.detach(), starts)
             first_terms = first_terms + self._num_loss_terms(step, starts)
@@ -906,15 +1070,22 @@ class Trainer:
                 extra[name] = extra[name] + value / len(chain)
         return loss_sum, first_sum, first_terms, extra
 
+    def _training_pass(self, batch) -> torch.Tensor:
+        """The model on a training batch, in bfloat16 with ``mixed_precision = "bf16"``;
+        the prediction in float32 for the loss."""
+        with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self._bf16):
+            return self.model(batch).float()
+
     def _train_batch(self, item, epoch: int):
         """A micro-batch of the train loader on the device, with scheduled sampling,
         noise and world edges."""
         prev_batches = None
         if isinstance(item, (tuple, list)):          # (sample, [predecessors])
             item, prev_batches = item
-            prev_batches = [prev_batch.to(self.device) for prev_batch in prev_batches]
-        batch = item.to(self.device)
-        if prev_batches and epoch > 0:
+            prev_batches = [self._to_device(prev_batch, self._train_set)
+                            for prev_batch in prev_batches]
+        batch = self._to_device(item, self._train_set)
+        if prev_batches and epoch > 0:   # the first epoch: ground truth, the model is untrained
             batch = self._apply_scheduled_sampling(batch, prev_batches, epoch)
         if self.config.world_noise_std > 0:   # also builds the world edges
             batch = self._apply_position_noise(batch)
@@ -945,8 +1116,16 @@ class Trainer:
 
     def _prepared(self, loader: DataLoader):
         """The batches of ``loader`` on the device, with world edges."""
+        dataset = base_dataset(loader.dataset)
         for batch in loader:
-            yield self._with_world_edges(batch.to(self.device))
+            yield self._with_world_edges(self._to_device(batch, dataset))
+
+    def _to_device(self, batch, dataset):
+        """``batch`` on the device; through its dataset, which attaches the exclusion
+        lists kept there (``TrajectoryDataset.to_device``)."""
+        if not hasattr(dataset, "to_device"):   # e.g. a loader over a list of samples
+            return batch.to(self.device)
+        return dataset.to_device(batch, self.device)
 
     def validate_rollout(self) -> Dict[str, float]:
         """Autoregressive rollout over the val split with the current weights."""
@@ -1003,9 +1182,13 @@ class Trainer:
 
     def train(self, train_loader: DataLoader, val_loader: DataLoader,
               start_epoch: int = 0) -> None:
-        """Main loop: train, validate, select, checkpoint, early-stop."""
+        """Main loop: train, validate, select, checkpoint, early-stop. With several
+        processes only process 0 does more than train (``_follow``)."""
+        if not self.is_main:
+            return self._follow(train_loader, start_epoch)
         cfg = self.config
-        machine = describe_machine(self.device)
+        machine = describe_machine(self.device) + (f"; {self.world} processes"
+                                                   if self.world > 1 else "")
         logger.info(f"Run {self.run_name} on {self.device} ({machine}), "
                     f"output: {self.checkpoint_dir}")
         logger.info(f"Config: {describe_config_source(cfg)}")
@@ -1023,6 +1206,12 @@ class Trainer:
         logger.info(f"Model: {count_parameters(self.model):,} parameters "
                     f"({architecture}, residual_target={cfg.residual_target})")
         self._log_training_options()
+        code = self.code_version
+        if code.get("commit"):
+            logger.info(f"Code: commit {code['commit'][:12]} ({code.get('branch')}), "
+                        f"{len(code.get('uncommitted_changes', []))} uncommitted changes")
+        else:
+            logger.info("Code: commit not known (no git checkout, no code_version.json)")
         config_path = self.checkpoint_dir / f"{self.run_name}_config.json"
         with open(config_path, "w", encoding="utf-8") as f:
             json.dump(cfg.to_dict(), f, indent=2)
@@ -1045,6 +1234,7 @@ class Trainer:
         for epoch in range(start_epoch, cfg.epochs):
             epoch_start = time.time()
             train_loss = self.train_epoch(train_loader, epoch)
+            train_seconds = time.time() - epoch_start   # the part several GPUs divide
             val_loss = self.validate(val_loader)
             rollout_metrics = self._rollout_metrics(epoch)
             learning_rate = self.optimizer.param_groups[0]["lr"]
@@ -1054,9 +1244,10 @@ class Trainer:
             values = {"val_loss": val_loss, **(rollout_metrics or {})}
             train_loss_clean = self.validate(train_eval_loader) if evaluated else None
 
+            plateau = values[self.selection.criteria[0]] if evaluated else None
             if isinstance(self.scheduler, ReduceLROnPlateau):
                 if evaluated:   # follows the first criterion
-                    self.scheduler.step(values[self.selection.criteria[0]])
+                    self.scheduler.step(plateau)
             elif isinstance(self.scheduler, CosineAnnealingLR):
                 self.scheduler.step()
 
@@ -1082,6 +1273,7 @@ class Trainer:
                 "val_loss": val_loss,
                 "learning_rate": learning_rate,
                 "epoch_time_seconds": round(epoch_durations[-1], 2),
+                "train_time_seconds": round(train_seconds, 2),
                 "is_best": is_best,
                 "peak_memory": {**peak_memory(self.device), "machine": machine},
             }
@@ -1108,6 +1300,8 @@ class Trainer:
             if (epoch + 1) % cfg.log_every == 0:
                 self._log_epoch(epoch, record, rollout_metrics, epoch_durations, start_time)
 
+            if self.world > 1:   # the other processes follow (_follow)
+                torch.distributed.broadcast_object_list([(plateau, self.selection.should_stop)], 0)
             if self.selection.should_stop:
                 logger.info(f"Early stopping after epoch {epoch + 1}: "
                             f"{self.selection.stop_reason()}")
@@ -1151,9 +1345,20 @@ class Trainer:
                                      "steps" if cfg.scheduler == "exponential" else "")
         logger.info(f"Optimizer: Adam lr={cfg.learning_rate}, weight_decay={cfg.weight_decay}, "
                     f"scheduler={scheduler}, grad clip {cfg.max_grad_norm}")
-        accumulation = (f" ({cfg.accumulation_steps} micro-batches of {cfg.micro_batch_size}"
-                        ", gradients accumulated)" if cfg.accumulation_steps > 1 else "")
+        micro, passes = cfg.local_batch(self.world)
+        accumulation = (f" ({self.world} processes, each {passes} x {micro} graphs, gradients "
+                        "summed)" if self.world > 1 else
+                        f" ({passes} micro-batches of {micro}, gradients accumulated)"
+                        if passes > 1 else "")
         logger.info(f"Batch: {cfg.batch_size} graphs per optimizer step{accumulation}")
+        if cfg.activation_checkpointing or self._bf16 or cfg.subgraph_nodes:
+            logger.info("Memory: " + ", ".join(
+                text for flag, text in ((cfg.activation_checkpointing,
+                                         "activations recomputed per block"),
+                                        (self._bf16, "training passes in bfloat16"),
+                                        (cfg.subgraph_nodes,
+                                         f"graphs over {cfg.subgraph_nodes} nodes in subgraphs"))
+                if flag))
         stress_noise = cfg.stress_noise_std if self.stress_prev_column is not None else 0.0
         logger.info(f"Noise: position {cfg.world_noise_std} "
                     f"{self.metadata.get('length_unit', SI_LENGTH)}, stress_prev {stress_noise}")
@@ -1239,6 +1444,7 @@ class Trainer:
             "metadata": self.metadata,
             "normalizer": self.normalizer.to_dict(),   # the scale the weights belong to
             "history": self.history,
+            "code_version": self.code_version,   # git state of the code that trains
         }, path)
         logger.debug(f"Saved {path}")
 

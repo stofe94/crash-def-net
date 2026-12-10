@@ -4,7 +4,7 @@
 # Rolls out the model of examples/bumper_beam/train.toml over the 7 test runs from 10 ms
 # (the frames of its training config), evaluates the run on it and renders an animation of
 # the trajectory at the median of the position error.
-# Walk-through: docs/getting-started/bumper-beam.md
+# Whole chain: docs/results/bumper-beam.md (Reproducing)
 #
 #   python predict/rollout.py --config examples/bumper_beam/rollout.toml
 #

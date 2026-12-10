@@ -35,7 +35,7 @@ general physics AI framework that also covers other problem classes, such as flu
 - **Fair comparison under a fixed protocol.** Data, seed, budget and recipe are fixed, and
   `check_protocol.py` checks every run against them. New architectures are compared with a
   MeshGraphNets baseline on the same contact edges and with the published results of the
-  MeshGraphNets paper ([protocol](guides/comparison-protocol.md#baselines),
+  [MeshGraphNets paper][pdf-pfaff2021] ([protocol](guides/comparison-protocol.md#baselines),
   [deforming plate results](results/deforming-plate.md)).
 - **Physics in the graph.** Every input stands for a physical quantity and enters where it
   acts ([design principles](concepts/overview.md#design-principles)):
@@ -53,7 +53,7 @@ general physics AI framework that also covers other problem classes, such as flu
       ([general data](concepts/graphs.md#general-meshes-and-run-parameters)).
     - Rigid parts are given actuators or free rigid bodies that keep their shape
       ([free rigid parts](concepts/graphs.md#free-rigid-parts)).
-- **MeshGraphNets and MGN-T, implemented from the papers.** The authors of MGN-T have not
+- **MeshGraphNets and MGN-T, implemented from the papers.** The [MGN-T paper][pdf-iparraguirre2026] names no
   published code; CrashDefNet implements it independently from the paper and documents every
   assumption that fills a gap ([models](concepts/models.md#assumptions-where-the-mgn-t-paper-leaves-gaps)).
 - **OpenRadioss runs and further raw formats (early stage).** The exporter reads OpenRadioss
@@ -66,8 +66,9 @@ general physics AI framework that also covers other problem classes, such as flu
   [choose the features](guides/training.md#choose-the-features),
   [verification status](concepts/graphs.md#general-meshes-and-run-parameters)).
 - **Built for large datasets.** Streaming, resumable export and lazy loading keep the memory
-  independent of the dataset size, up to a few hundred GB; micro-batches train large models
-  on large meshes ([scaling](concepts/scaling.md)).
+  independent of the dataset size, up to a few hundred GB; micro-batches, activation
+  checkpointing, bfloat16 and subgraphs train large models on large meshes, and a training
+  runs on several GPUs ([scaling](concepts/scaling.md), [several GPUs](guides/training.md#several-gpus)).
 - **Documented as a reference.** Tutorials, guides, concepts and a reference of every command
   line option, config key and file format ([command line](reference/cli.md),
   [configuration](reference/configuration.md), [file formats](reference/file-formats.md)).
@@ -75,3 +76,6 @@ general physics AI framework that also covers other problem classes, such as flu
   that can be read end to end. Everything runs on your own machines, also on a CPU, so
   confidential simulation data stays on site
   ([installation](getting-started/installation.md#requirements)).
+
+[pdf-pfaff2021]: https://arxiv.org/pdf/2010.03409
+[pdf-iparraguirre2026]: https://arxiv.org/pdf/2601.23177

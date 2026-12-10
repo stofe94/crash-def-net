@@ -18,6 +18,7 @@ models/
   meshgraphnets.py           MeshGraphNets (mesh + world edges)
   mgn_t.py                   MeshGraphNet-Transformer (physics attention)
   residual.py                optional residual target wrapper
+  partition.py               subgraphs for graphs too large for one GPU
 train/                       training CLI, config, trainer, early stopping
 predict/
   rollout.py                 autoregressive rollout, rollout metrics, .vtu export

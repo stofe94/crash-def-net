@@ -110,6 +110,7 @@ Written by [`train.py`](cli.md#train) into `[checkpointing] checkpoint_dir`
 | `history` | the records of `history.json` up to this epoch |
 | `optimizer_state_dict`, `scheduler_state_dict` | for `--resume`; `None` when `best_model.pt` holds the weights of an earlier evaluation |
 | `best_val_loss` | selection score of the selected evaluation (0 = best in all criteria) |
+| `code_version` | the git state of the code that trained: `commit`, `branch`, `uncommitted_changes`, as `environment.git` of [rollout_info.json](#rollout_infojson) |
 
 The attribute names of the model's modules are `state_dict` keys: renaming them breaks
 existing checkpoints.
@@ -121,6 +122,7 @@ A list with one record per epoch:
 | Key | Content |
 |---|---|
 | `epoch`, `train_loss`, `val_loss`, `learning_rate`, `epoch_time_seconds` | always |
+| `train_time_seconds` | the training part of `epoch_time_seconds`, without the validation |
 | `val_rollout_mse`, `val_rollout_pos_rmse`, `val_rollout_pos_rmse_final` | at evaluations with rollout validation |
 | `val_rollout_edge_rmse`, `val_rollout_body_pos_rmse_final`, `val_rollout_body_vel_rmse_final` | at evaluations with rollout validation: length error of the mesh edges, mean over the steps; position and velocity error of the free rigid bodies at the last step (with such bodies); in m, m per frame |
 | `train_edge_stretch_loss`, `train_rigid_body_loss` | with the [additional loss terms](../concepts/training.md#loss-and-optimizer-step): the term unweighted, mean over the epoch |
@@ -151,10 +153,10 @@ The call, model, data, settings and environment of the rollout:
 | Key | Content |
 |---|---|
 | `status`, `started`, `finished`, `duration_seconds`, `command` | the call |
-| `model` | `checkpoint` (path, size, modification time, SHA-256), `training_run`, `epoch`, `architecture`, `parameters`, `training_config` |
+| `model` | `checkpoint` (path, size, modification time, SHA-256), `training_run`, `epoch`, `architecture`, `parameters`, `training_config`, `training_code` (the `code_version` of the checkpoint) |
 | `data` | `data_dir`, `dataset_db` (with `fingerprint`), `normalizer` (with SHA-256) and `normalizer_source`, `split`, `max_sequences`, `start_frame` and `end_frame` (the raw frames the rollout starts and ends with: given, or those of the training; null: the whole trajectory), `max_steps`, `metadata`, `matches_training_dataset`, `differences_to_training_dataset` |
-| `settings` | `device`, `export_vtu`, `one_step`, `config_file` (the file of `--config`, if any), `evaluate`, `animate` |
-| `environment` | `git` (`commit`, `branch`, `uncommitted_changes`), `host`, versions of Python, PyTorch and PyG |
+| `settings` | `device`, `export_vtu`, `vtu_trajectories`, `vtu_every`, `one_step`, `config_file` (the file of `--config`, if any), `evaluate`, `animate` |
+| `environment` | `git` (`commit`, `branch`, `uncommitted_changes`; in a copy of the code without `.git`, such as the Docker image, the content of a `code_version.json` next to the code, with `source`, if one was written when the code was copied), `host`, versions of Python, PyTorch and PyG |
 | `results` | `summary_file`, `initial_frame`, `sequences`, `rollout_metrics`, `mean_mse_normalized`, `mean_position_rmse`, `final_position_rmse`, `position_rel_l2`, `rmse_per_field`; of prediction data `ground_truth: false` instead of the errors, and `data` holds the verdicts of the check (`applicability`) |
 
 ### Rollout summary

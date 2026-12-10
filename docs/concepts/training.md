@@ -29,7 +29,7 @@ The default, and the training of MeshGraphNets and MGN-T: every sample is a grap
 state at t from the simulation, its targets the velocity to t + 1 and the result fields at
 t + 1, and the loss covers this one step.
 
-- **Position noise** (`[noise] world_noise_std`, MeshGraphNets paper: 3·10⁻³): drawn anew
+- **Position noise** (`[noise] world_noise_std`, [MeshGraphNets paper][pdf-pfaff2021]: 3·10⁻³): drawn anew
   for every batch and added to the current positions of the free nodes. As in that paper, the
   next state stays unchanged, so the velocity target is corrected by the noise. `velocity_prev`
   (if present) and all edges, including the contact edges, are rebuilt consistently.
@@ -37,11 +37,12 @@ t + 1, and the loss covers this one step.
 - **Stress noise** (`[noise] stress_noise_std`, history layout only):
   noise on `stress_prev` of the nodes in the loss; the target stays, so the model learns to
   correct a previous value that drifts.
-- **Scheduled sampling** (optional, needs the history layout; after Bengio et al., 2015): the
+- **Scheduled sampling** (optional, needs the history layout; after [Bengio et al., 2015][pdf-bengio2015]): the
   prediction for the previous sample replaces `*_prev` on a fraction of the nodes, and the
   current positions move consistently. The share of the nodes that keep the ground truth
   falls linearly from `start_ratio` to `end_ratio` over `warmup_epochs` and then stays
-  there. With `steps` > 1
+  there; the first epoch trains on the ground truth alone, whatever `start_ratio`, since the
+  model is untrained then. With `steps` > 1
   the model rolls out from that many samples back, the predicted state of every step
   feeding the next on all nodes, so that the inputs carry the drift of a short rollout. The
   share then applies to whole samples: a sample takes the rolled-out state on all its nodes
@@ -81,7 +82,7 @@ samples of a trajectory instead of single samples:
 
 - **Loss:** MSE (or MAE / Huber / smooth L1) on the normalized targets, only on the
   nodes in `loss_mask` (all except the actuator: the nodes of the deformable bodies, over
-  which the MGN-T paper averages its loss), without targets a node
+  which the [MGN-T paper][pdf-iparraguirre2026] averages its loss), without targets a node
   [does not have](graphs.md#general-meshes-and-run-parameters); with rollout training on
   every step of a window ([training methods](#training-methods)).
 - **Additional loss terms** (optional, `[loss]`, weight 0 = off), squared errors in units of
@@ -105,6 +106,14 @@ samples of a trajectory instead of single samples:
   micro_batch_size` forward passes make one optimizer step, with the loss normalized
   over the whole batch, so the step equals that of one batch of `batch_size` while only
   one micro-batch is in memory.
+- **Several GPUs** (data parallel, [several GPUs](../guides/training.md#several-gpus)): each
+  process computes the gradients of its share of the batch, and they are summed before the
+  step, with the loss normalized over the batch of all processes; the step thus equals that
+  of one process with the same `batch_size`. Each process draws its own noise. Process 0
+  validates and selects the model; the others follow its decisions.
+- **Activation checkpointing, bfloat16 and subgraphs** (`activation_checkpointing`,
+  `mixed_precision`, `subgraph_nodes`): less GPU memory per sample for large meshes
+  ([memory of one sample](scaling.md#memory-of-one-sample)).
 
 ## Evaluations
 
@@ -144,3 +153,7 @@ stopping.
   scatter by several % between evaluations, so the selected model need not be the best
   on the test split. Adapt criteria, `patience` and `min_epochs` to how much they
   scatter on your data.
+
+[pdf-pfaff2021]: https://arxiv.org/pdf/2010.03409
+[pdf-iparraguirre2026]: https://arxiv.org/pdf/2601.23177
+[pdf-bengio2015]: https://arxiv.org/pdf/1506.03099

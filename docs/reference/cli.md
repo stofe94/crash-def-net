@@ -83,6 +83,7 @@ python -m dataset_preprocessor.export [options]
 |---|---|---|
 | `--resume, --no-resume` | `--no-resume` | Continue an interrupted export in --out-dir (same options) after its last complete trajectory |
 | `--edge-stats-stride EDGE_STATS_STRIDE` | `1` | Fit the edge statistics (a contact search per frame) on every k-th sample of a trajectory only; 1 = all |
+| `--workers WORKERS` | `1` | Processes for the statistics of the train runs, which read the runs a second time; 1 = this process only |
 | `--block-mb BLOCK_MB` | `1024` | LS-DYNA / VTK: read the frames of a run in blocks of about this size (MB), so a run need not fit into memory |
 
 ## tfrecord_to_d3plot
@@ -201,8 +202,11 @@ python predict/rollout.py [options]
 | `--max-steps MAX_STEPS` | – | Steps per trajectory (default: all) |
 | `--device {auto,cpu,cuda}` | `auto` | Auto: the GPU if available |
 | `--export-vtu, --no-export-vtu` | `--export-vtu` | Write one .vtu per step (prediction / ground truth / error); needs pyvista |
+| `--vtu-trajectories VTU_TRAJECTORIES [VTU_TRAJECTORIES ...]` | – | With --export-vtu: only these trajectories, e.g. test_traj0136 (default: all); with --animate the animated one is always written |
+| `--vtu-every VTU_EVERY` | `1` | With --export-vtu: every k-th frame of the dataset, and the last one |
 | `--one-step, --no-one-step` | `--one-step` | Also compute the one-step rollout metrics RMSE-1 (a second model call per step) |
 | `--lazy, --no-lazy` | – | Read the frames from dataset.db on access instead of loading the split (default: as in the training) |
+| `--subgraph-nodes SUBGRAPH_NODES` | – | Run graphs with more nodes in subgraphs of at most this many nodes with their halos, with the same predictions; 0: whole graphs (default: as in the training) |
 | `--evaluate, --no-evaluate` | `--no-evaluate` | Evaluate the run on this rollout right after it (utils/evaluate_run.py) |
 | `--evaluation-output-dir EVALUATION_OUTPUT_DIR` | – | With --evaluate: new or empty folder for the evaluation (default: evaluations/&lt;time&gt;_&lt;run&gt;_evaluation) |
 | `--animate, --no-animate` | `--no-animate` | Render one trajectory of this rollout as an animated GIF right after it (utils/animate_rollout.py); needs the .vtu export |

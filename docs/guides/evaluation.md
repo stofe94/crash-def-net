@@ -45,8 +45,8 @@ python utils/compare_paper.py                      # every finished rollout in r
 python utils/compare_paper.py rollouts/<a> rollouts/<b> --exclude test_traj0149
 ```
 
-Compares the rollout metrics of the rollouts with those of MGN-T (arXiv v4, Tab. 3 on
-p. 7) and MeshGraphNets (Pfaff et al. 2021, Tab. 1 on p. 7, with the standard error over the 100
+Compares the rollout metrics of the rollouts with those of MGN-T ([arXiv v4][pdf-iparraguirre2026], Tab. 3 on
+p. 7) and MeshGraphNets ([Pfaff et al. 2021][pdf-pfaff2021], Tab. 1 on p. 7, with the standard error over the 100
 test trajectories; the MGN-T paper repeats these values without it in Tab. 2) and writes
 a new folder `evaluations/<YYYYMMDD_HHMMSS>_paper_comparison/`:
 
@@ -74,3 +74,6 @@ Checks every rollout against the protocol config (dataset fingerprint, seed, bud
 recipe; only the declared variations may differ) and compares the runs with the first
 one, the reference, trajectory by trajectory. How to run a comparison and read the
 result: [comparison protocol](../guides/comparison-protocol.md).
+
+[pdf-pfaff2021]: https://arxiv.org/pdf/2010.03409
+[pdf-iparraguirre2026]: https://arxiv.org/pdf/2601.23177

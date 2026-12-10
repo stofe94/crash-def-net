@@ -6,6 +6,7 @@ rollouts/
 evaluations/
 test/
 archive/
+backup/
 
 
 # Papers are kept locally next to the docs, but not redistributed

@@ -140,11 +140,11 @@ Terms from finite element simulation and from machine learning as CrashDefNet us
   step.
 
 **MeshGraphNets (MGN)**
-: The graph network for mesh-based simulation by Pfaff et al. (ICLR 2021): 15 message
+: The graph network for mesh-based simulation by [Pfaff et al. (ICLR 2021)][pdf-pfaff2021]: 15 message
   passing steps over mesh and world edges. [Models](../concepts/models.md#meshgraphnets-meshgraphnets)
 
 **MeshGraphNet-Transformer (MGN-T)**
-: The architecture by Iparraguirre et al. (2026): local message passing, a transformer
+: The architecture by [Iparraguirre et al. (2026)][pdf-iparraguirre2026]: local message passing, a transformer
   with physics attention over the structure, local message passing again.
   [Models](../concepts/models.md#meshgraphnet-transformer-mgn_t)
 
@@ -242,6 +242,11 @@ Terms from finite element simulation and from machine learning as CrashDefNet us
 : Raw simulation steps between two exported frames (`--time-stride`); MeshGraphNets and
   MGN-T use every step of `deforming_plate`.
 
+**Subgraph**
+: A patch of a large graph with its halo, the nodes within as many hops as the model has
+  message passing steps; a graph that runs in subgraphs needs the activation memory of one of
+  them, with the same predictions (`subgraph_nodes`). [Scaling](../concepts/scaling.md#subgraphs)
+
 **Trajectory**
 : One simulation run: a geometry with its mesh, followed over the load case. In
   `deforming_plate`, every trajectory has its own geometry.
@@ -254,3 +259,6 @@ Terms from finite element simulation and from machine learning as CrashDefNet us
 : An edge between two nodes closer than the contact radius in the current state that are
   not linked through the material. Rebuilt from the positions at every step.
   [World edge variants](../concepts/graphs.md#world-edge-variants-model-world_edges)
+
+[pdf-pfaff2021]: https://arxiv.org/pdf/2010.03409
+[pdf-iparraguirre2026]: https://arxiv.org/pdf/2601.23177

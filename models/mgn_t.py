@@ -63,7 +63,7 @@ latents, as in ``models/meshgraphnets.py`` (Global block); the transformer stage
 leaves the global latents as they are.
 """
 
-from typing import List, Optional
+from typing import List, NamedTuple, Optional
 
 import torch
 import torch.nn as nn
@@ -75,8 +75,10 @@ from models.meshgraphnets import (  # noqa: F401
     count_parameters,
     graph_index,
     make_mlp,
+    maybe_checkpointed,
     run_blocks,
 )
+from models.partition import in_subgraphs, predict_in_subgraphs
 
 _ACTIVATION = nn.LeakyReLU   # paper: LeakyReLU in every MLP
 # Nodes of the global stage: the simulated structure (paper) or every node (up to v0.2.0).
@@ -179,6 +181,14 @@ class TransformerBlock(nn.Module):
         return x + self.ffn(self.ffn_norm(x))
 
 
+class HeadState(NamedTuple):
+    """Latents after the encoders and the pre-processing MPNN, which the refinement reads."""
+    nodes: torch.Tensor
+    edge_sets: list
+    globals_: Optional[torch.Tensor]
+    graph: torch.Tensor
+
+
 class MgnTransformer(nn.Module):
     """Local message passing stages around a global transformer.
 
@@ -246,24 +256,53 @@ class MgnTransformer(nn.Module):
         self.from_token_dim = nn.Linear(token_dim, latent_size)
 
         self.decoder = make_mlp(latent_size, output_dim, latent_size, layer_norm=False, **mlp)
+        # Set by the trainer, not in the state_dict: recompute the activations of every
+        # encoder, block and the decoder in the backward pass (models/meshgraphnets.py).
+        self.activation_checkpointing = False
+        self.subgraph_nodes = None   # set by trainer and rollout (models/partition.py)
+
+    @property
+    def head_hops(self) -> int:
+        """Hops of the pre-processing MPNN (models/partition.py)."""
+        return len(self.pre_processor)
+
+    @property
+    def tail_hops(self) -> int:
+        """Hops of the refinement MPNN (models/partition.py)."""
+        return len(self.refinement_processor)
 
     def forward(self, data) -> torch.Tensor:
-        nodes = self.node_encoder(data.x)
-        edge_sets = [(self.mesh_edge_encoder(data.edge_attr), data.edge_index)]
+        if in_subgraphs(self, data):
+            return predict_in_subgraphs(self, data)
+        state = self.head(data)
+        return self.tail(state, self.global_update(state.nodes, data))
+
+    def head(self, data) -> HeadState:
+        """Encoders and the pre-processing MPNN (local)."""
+        ckpt = self.activation_checkpointing
+        nodes = maybe_checkpointed(ckpt, self.node_encoder, data.x)
+        edge_sets = [(maybe_checkpointed(ckpt, self.mesh_edge_encoder, data.edge_attr),
+                      data.edge_index)]
         if self.use_world_edges:
             world_index = getattr(data, "world_edge_index", None)
             world_attr = getattr(data, "world_edge_attr", None)
             if world_index is None:   # sample without contact
                 world_index = data.edge_index.new_zeros(2, 0)
                 world_attr = data.edge_attr.new_zeros(0, self.world_edge_in_dim)
-            edge_sets.append((self.world_edge_encoder(world_attr), world_index))
+            edge_sets.append((maybe_checkpointed(ckpt, self.world_edge_encoder, world_attr),
+                              world_index))
         graph = graph_index(data, nodes.shape[0])
         globals_ = self.global_encoder(data.u) if self.use_globals else None
-
         nodes, edge_sets, globals_ = run_blocks(self.pre_processor, nodes, edge_sets,
-                                                globals_, graph)
+                                                globals_, graph, checkpointing=ckpt)
+        return HeadState(nodes, edge_sets, globals_, graph)
 
-        latents, batch, mesh_pos = nodes, graph, self._mesh_positions(data)
+    def global_update(self, nodes: torch.Tensor, data) -> torch.Tensor:
+        """The transformer stage (global): the update of every node latent, 0 at the nodes
+        it leaves out."""
+        ckpt = self.activation_checkpointing
+        latents, batch, mesh_pos = nodes, graph_index(data, nodes.shape[0]), \
+            self._mesh_positions(data)
         if self.transformer_nodes == "structure":   # without the actuator (paper Sec. 3.3)
             index = structure_node_mask(data.x).nonzero().squeeze(1)
             latents, batch, mesh_pos = nodes[index], batch[index], mesh_pos[index]
@@ -271,13 +310,20 @@ class MgnTransformer(nn.Module):
         tokens = self.to_token_dim(
             torch.cat((latents, self.position_encoding(mesh_pos, sizes)), dim=-1))
         for block in self.transformer:
-            tokens = block(tokens, sizes)
+            tokens = maybe_checkpointed(ckpt, block, tokens, sizes)
         update = self.from_token_dim(tokens)   # residual around the global stage
-        nodes = nodes + update if self.transformer_nodes == "all" else \
-            nodes.index_add(0, index, update)
+        # In the dtype of the node latents: under autocast a linear layer gives bfloat16,
+        # while the latents after LayerNorm are float32 on CUDA (bfloat16 on the CPU)
+        return update if self.transformer_nodes == "all" else \
+            torch.zeros_like(nodes).index_add(0, index, update.to(nodes.dtype))
 
-        nodes, _, _ = run_blocks(self.refinement_processor, nodes, edge_sets, globals_, graph)
-        return self.decoder(nodes)
+    def tail(self, state: HeadState, update: torch.Tensor) -> torch.Tensor:
+        """The refinement MPNN (local) on the updated latents, and the decoder."""
+        ckpt = self.activation_checkpointing
+        nodes, _, _ = run_blocks(self.refinement_processor, state.nodes + update,
+                                 state.edge_sets, state.globals_, state.graph,
+                                 checkpointing=ckpt)
+        return maybe_checkpointed(ckpt, self.decoder, nodes)
 
     @staticmethod
     def _mesh_positions(data) -> torch.Tensor:

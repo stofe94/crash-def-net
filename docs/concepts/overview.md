@@ -147,11 +147,11 @@ only where and when they meet, and the actuator acts on the structure only throu
 ### Time schemes
 
 Learned crash models resolve the time dependence of a load case in three ways
-([Nabian et al., 2025; Akhare et al., 2026](../about/index.md#references)):
+([Nabian et al., 2025][pdf-nabian2025]; [Akhare et al., 2026][pdf-akhare2026]):
 
 | Scheme | The state at time t is predicted from |
 |---|---|
-| Autoregressive | the state one step before, step by step from the initial state |
+| Autoregressive | the states before, step by step from the initial state |
 | One-shot | the initial state, all states in one pass |
 | Time-conditional | the initial state and the time t, each state on its own |
 
@@ -174,7 +174,7 @@ in the state it gets as input:
   it has not seen in training, and small errors can grow from step to step.
 - **Noise on the inputs:** the positions get noise, and the target is corrected so that it
   leads back to the true next state; the model learns to pull small deviations back
-  ([Pfaff et al., 2021](../about/index.md#references)).
+  ([Pfaff et al., 2021][pdf-pfaff2021]).
 - **Scheduled sampling:** part of the inputs come from the model's own predictions for the
   steps before, computed without gradients, so that they carry the drift of a short rollout.
 - **Rollout training** (autoregressive rollout training): the model runs over several steps,
@@ -229,3 +229,7 @@ whole load case:
 - **Lean code.** Plain PyTorch and PyTorch Geometric, readable end to end; a new
   architecture is one file and a few lines.
   [Add an architecture](../guides/adding-an-architecture.md)
+
+[pdf-pfaff2021]: https://arxiv.org/pdf/2010.03409
+[pdf-nabian2025]: https://arxiv.org/pdf/2510.15201
+[pdf-akhare2026]: https://arxiv.org/pdf/2605.27758

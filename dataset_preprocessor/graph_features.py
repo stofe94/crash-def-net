@@ -536,6 +536,77 @@ def graph_sizes(batch: torch.Tensor) -> List[int]:
     return torch.bincount(batch).tolist() if batch.numel() else []
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Subgraphs (graphs too large for one GPU, models/partition.py)
+# ─────────────────────────────────────────────────────────────────────────────
+
+@dataclass
+class Subgraph:
+    """A patch of a graph with its halo, as indices into the whole graph."""
+    nodes: torch.Tensor              # (n,) the nodes of the subgraph
+    edges: List[torch.Tensor]        # per edge set: the edges kept
+    edge_index: List[torch.Tensor]   # per edge set: those edges in subgraph numbering
+    own: torch.Tensor                # positions in ``nodes`` of the patch nodes
+    patch: torch.Tensor              # the patch nodes, ``nodes[own]``
+
+
+def partition_nodes(pos: torch.Tensor, sizes: Sequence[int], max_nodes: int
+                    ) -> List[torch.Tensor]:
+    """Patches of at most ``max_nodes`` nodes of every graph of a batch (``sizes``: nodes
+    per graph, consecutive blocks), by recursive coordinate bisection of ``pos``: every cut
+    goes across the widest extent and gives both sides their share of the patches.
+    Compact patches keep the halos small. Returns the nodes of every patch."""
+    patches: List[torch.Tensor] = []
+    start = 0
+    for size in sizes:
+        nodes = torch.arange(start, start + size, device=pos.device)
+        _bisect(pos, nodes, -(-size // max_nodes), patches)
+        start += size
+    return patches
+
+
+def _bisect(pos: torch.Tensor, nodes: torch.Tensor, parts: int,
+            patches: List[torch.Tensor]) -> None:
+    if parts <= 1:
+        if nodes.numel():
+            patches.append(nodes)
+        return
+    points = pos[nodes]
+    axis = (points.max(0).values - points.min(0).values).argmax().view(1)
+    order = points.index_select(1, axis).squeeze(1).argsort()
+    left = parts // 2
+    cut = nodes.numel() * left // parts
+    _bisect(pos, nodes[order[:cut]], left, patches)
+    _bisect(pos, nodes[order[cut:]], parts - left, patches)
+
+
+def halo_subgraph(patch: torch.Tensor, num_nodes: int, edge_indices: List[torch.Tensor],
+                  hops: int) -> Subgraph:
+    """``patch`` with its halo: every node from which a path of at most ``hops`` edges of
+    ``edge_indices`` (sender -> receiver) leads into the patch, and every edge between
+    these nodes. After ``hops`` message passing steps a node depends on exactly the nodes
+    within ``hops`` such edges, so the latents of the patch nodes equal those on the whole
+    graph. A few reads from the device per subgraph (its nodes, edges and patch)."""
+    device = patch.device
+    in_patch = torch.zeros(num_nodes, dtype=torch.bool, device=device)
+    in_patch[patch] = True
+    senders = torch.cat([index[0] for index in edge_indices])
+    receivers = torch.cat([index[1] for index in edge_indices])
+    reached = in_patch
+    for _ in range(hops):
+        incoming = torch.zeros(num_nodes, dtype=torch.int32, device=device)
+        incoming.index_add_(0, senders, reached[receivers].to(torch.int32))
+        reached = reached | (incoming > 0)
+    nodes = reached.nonzero().squeeze(1)
+    local = torch.full((num_nodes,), -1, dtype=torch.long, device=device)
+    local[nodes] = torch.arange(nodes.numel(), device=device)
+    edges = [(reached[index[0]] & reached[index[1]]).nonzero().squeeze(1)
+             for index in edge_indices]
+    own = in_patch[nodes].nonzero().squeeze(1)
+    return Subgraph(nodes, edges, [local[index[:, kept]] for index, kept in
+                                   zip(edge_indices, edges)], own, nodes[own])
+
+
 def _cell_list_pairs(pos: torch.Tensor, radius: float) -> Tuple[torch.Tensor, torch.Tensor]:
     """Pairs closer than ``radius`` of one graph via a cell list, sorted by (i, j).
 
@@ -652,6 +723,13 @@ def shell_faces(cells, cell_types=None) -> torch.Tensor:
     return faces.t().contiguous()
 
 
+# Matrices per call of eigh in node_normals: torch solves many small matrices on CUDA with
+# cuSOLVER's batched solver, which refuses batches of millions of matrices
+# (CUSOLVER_STATUS_INVALID_VALUE from its workspace query). Each matrix is solved on its own,
+# so the chunks change nothing.
+EIGH_CHUNK = 2 ** 17
+
+
 def node_normals(pos: torch.Tensor, face: torch.Tensor) -> torch.Tensor:
     """(N, 3) unit normal at every node: the dominant direction of the normals of the
     shell faces around it, the eigenvector of the largest eigenvalue of their area-weighted
@@ -669,7 +747,8 @@ def node_normals(pos: torch.Tensor, face: torch.Tensor) -> torch.Tensor:
         moment = torch.zeros((pos.shape[0], 3, 3), dtype=pos.dtype, device=pos.device)
         for corner in face:
             moment.index_add_(0, corner, outer)
-        values, vectors = torch.linalg.eigh(moment)              # ascending eigenvalues
+        values, vectors = map(torch.cat, zip(*(torch.linalg.eigh(part)   # ascending
+                                               for part in moment.split(EIGH_CHUNK))))
         return vectors[:, :, -1] * (values[:, -1:] > 0)
 
 

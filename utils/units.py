@@ -8,7 +8,7 @@ MPa) and records the units of length and stress (``--length-unit``,
 ``deforming_plate``). Models, contact radius and position noise work in the units of
 the data. The rollout converts its metrics to SI (positions and velocities in m, the
 stresses in Pa), so that every report reads them alike. The reports show lengths in mm
-and the stress in kPa for data in Pa or kPa (the units of the paper tables), else in
+and the stress in kPa for data in Pa or kPa (the units of the MGN-T paper, v3, Tab. 5), else in
 the stress unit of the data, e.g. MPa (``stress_display``). The stresses are the
 result fields in ``STRESS_FIELDS``; every other result field keeps the units of the
 data.

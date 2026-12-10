@@ -22,7 +22,7 @@ Times in this documentation that name no GPU were measured on a 6-core desktop C
 | Config (quick start dataset of `deforming_plate`, 8/2/2 trajectories) | Parameters | Per epoch | 5 epochs | Memory |
 |---|---|---|---|---|
 | `examples/quick_start/train.toml` (MGN-T, minimal size) | 50 k | ~22 s | ~2 min | 0.6 GB |
-| same with `architecture = "meshgraphnets"` (latent 64, 8 steps) | 0.53 M | ~2 min | ~10 min | 1.2 GB |
+| same with `architecture = "meshgraphnets"` (latent 64, 8 steps) | 0.53 M | ~2 min | ~10 min | 0.9 GB |
 
 ## Get the code
 
@@ -91,8 +91,8 @@ dataset from the
 the benchmark on which CrashDefNet was built up. It is not part of the repository and comes
 under DeepMind's terms, not CrashDefNet's license ([details](../concepts/graphs.md#the-benchmark)).
 The crash datasets are downloaded in the steps of their pages
-([bumper beam tutorial](bumper-beam.md#1-raw-data),
-[bumper beam DoE](../results/bumper-beam-doe.md#reproducing)). The example config and the
+([bumper beam DoE tutorial](bumper-beam.md#1-raw-data),
+[bumper beam](../results/bumper-beam.md#reproducing)). The example config and the
 quick start need only [`meta.json`](https://storage.googleapis.com/dm-meshgraphnets/deforming_plate/meta.json) and [`test.tfrecord`](https://storage.googleapis.com/dm-meshgraphnets/deforming_plate/test.tfrecord)
 (~0.8 GB, 100 trajectories); the exporter splits its trajectories into separate train,
 validation and test sets. The folder address itself cannot be browsed; only the links to
@@ -159,5 +159,5 @@ python utils/compare_paper.py
 - [The CrashDefNet app](../guides/app.md): `python utils/app.py` opens a page in the browser
   that leads through the whole workflow.
 - [Tutorial: first training](first-training.md): a training whose result can be analysed.
-- [Tutorial: bumper beam](bumper-beam.md): a real crash case.
+- [Tutorial: bumper beam design of experiments](bumper-beam.md): a real crash case.
 - [How CrashDefNet works](../concepts/overview.md): the stages and the files between them.

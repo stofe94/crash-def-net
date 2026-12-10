@@ -5,7 +5,7 @@
 # examples/bumper_beam_doe/export.toml, from the undeformed state over all 51 states. The
 # settings of the published results (docs/results/bumper-beam-doe.md): 25 epochs, batch 2,
 # ~7 h 20 min on one NVIDIA RTX A4000 (16 GB), GPU memory ~5.3 GB, RAM ~11.8 GB in the main
-# process.
+# process. Walk-through: docs/getting-started/bumper-beam.md
 #
 #   python train/train.py --config examples/bumper_beam_doe/train.toml
 #

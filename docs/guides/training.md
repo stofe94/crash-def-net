@@ -119,6 +119,7 @@ world_noise_std = 3e-3   # on the inputs, in the length unit of the data
 [scheduled_sampling]
 enabled       = true
 start_ratio   = 1.0      # share of the nodes that keep the ground truth at the start
+                         # (the first epoch: all of them)
 end_ratio     = 0.3      # after the warmup
 warmup_epochs = 50
 steps         = 1        # predicted steps before the sample
@@ -136,13 +137,27 @@ steps   = 4              # steps of a window: the first from the ground truth
   reaches the end of its decay later; `decay_steps = "auto"` and `cosine` follow the epochs.
 - The noise applies to both; with rollout training to the first step of every window.
 
+## Several GPUs
+
+With several GPUs in one machine, `torchrun` starts one process per GPU:
+
+```bash
+torchrun --nproc_per_node=4 train/train.py --config configs/my_run.toml
+```
+
+`batch_size` counts the graphs of all processes and must be a multiple of their number;
+`micro_batch_size` splits the share of each process. Process 0 validates, saves and writes
+the log and the history, so the run folder is the same as with one GPU. How the processes
+make one optimizer step: [training](../concepts/training.md#loss-and-optimizer-step). In
+the Docker container: `NPROC` ([Docker](docker.md#train)).
+
 ## Output
 
 Everything goes into `[checkpointing].checkpoint_dir`:
 
 | File | Content |
 |---|---|
-| `best_model.pt` | selected model; like every checkpoint with the config, the metadata and the normalizer its weights belong to |
+| `best_model.pt` | selected model; like every checkpoint with the config, the metadata and the normalizer its weights belong to, and the git state of the code that trained it |
 | `checkpoint_epoch_N.pt` | every `save_every` epochs |
 | `candidates/` | with more than one criterion: weights of the evaluations that can still be selected, removed at the regular end of the run |
 | `history.json` | per epoch: losses, rollout metrics, learning rate, duration, selection, peak memory; the last record notes how the run ended |

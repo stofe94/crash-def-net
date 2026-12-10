@@ -14,10 +14,14 @@ Usage
 Output in ``[checkpointing].checkpoint_dir``: ``best_model.pt``, periodic
 ``checkpoint_epoch_N.pt``, ``history.json`` (per-epoch losses), the run's log
 and config, and ``test_metrics.json``.
+
+Several GPUs (data parallel, one process each, ``batch_size`` counted over all):
+    torchrun --nproc_per_node=4 train/train.py --config ...
 """
 
 import argparse
 import json
+import logging
 import math
 import sys
 from pathlib import Path
@@ -36,6 +40,7 @@ from train.trainer import (  # noqa: E402
     checkpoint_normalizer,
     create_dataloaders,
     create_model,
+    init_processes,
     logger,
     new_run_name,
     setup_logging,
@@ -79,8 +84,15 @@ def main(argv=None) -> None:
     args = vars(build_parser().parse_args(argv))
     config_path = args.pop("config", str(DEFAULT_CONFIG))
     config = TrainingConfig.from_toml(config_path, overrides=args)
-    run_name = new_run_name()
-    setup_logging(Path(config.checkpoint_dir) / f"{run_name}.log")
+    rank, world = init_processes(config.device)   # several only under torchrun
+    run_name = [new_run_name()]
+    if world > 1:   # the name of process 0, which alone logs and saves
+        torch.distributed.broadcast_object_list(run_name, 0)
+    run_name = run_name[0]
+    if rank == 0:
+        setup_logging(Path(config.checkpoint_dir) / f"{run_name}.log")
+    else:
+        logger.setLevel(logging.WARNING)
 
     torch.manual_seed(config.seed)
     if torch.cuda.is_available():
@@ -113,13 +125,21 @@ def main(argv=None) -> None:
         normalizer = load_statistics(data_dir, config.features)
 
     train_loader, val_loader, test_loader = create_dataloaders(config, normalizer)
-    config.resolve_lr_decay_steps(math.ceil(len(train_loader) / config.accumulation_steps))
+    config.resolve_lr_decay_steps(math.ceil(len(train_loader) / config.local_batch(world)[1]))
     model = create_model(config, metadata, normalizer)
     trainer = Trainer(model, config, normalizer, metadata, run_name)
+    if world > 1:   # the same weights everywhere (Trainer), then noise of its own per process
+        torch.manual_seed(config.seed + rank)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(config.seed + rank)
 
     start_epoch = trainer.load_checkpoint(config.resume) if config.resume else 0
     trainer.train(train_loader, val_loader, start_epoch)
-    trainer.evaluate_and_save(test_loader)
+    if rank == 0:
+        trainer.evaluate_and_save(test_loader)
+    if world > 1:
+        torch.distributed.barrier()
+        torch.distributed.destroy_process_group()
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@
 # The OpenRadioss runs of OpenRadioss-BumperBeam-DoE135 (Hugging Face), with the pole
 # inserted as a mesh by utils/remesh_pole.py at the position of each run, so that it acts
 # through contact edges. Settings of the published results: docs/results/bumper-beam-doe.md
+# Walk-through: docs/getting-started/bumper-beam.md
 #
 #   hf download stofe94/OpenRadioss-BumperBeam-DoE135 --repo-type dataset \
 #       --local-dir datasets/OpenRadioss-BumperBeam-DoE135

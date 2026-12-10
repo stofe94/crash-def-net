@@ -46,7 +46,19 @@ that accepts it can use them (the existing ones in their
 [global block](../concepts/models.md#global-block-run-parameters)).
 
 Details of the features: [data and graphs](../concepts/graphs.md). The building blocks of the existing models
-can be reused, e.g. `make_mlp` and `GraphNetBlock` from `models/meshgraphnets.py`.
+can be reused, e.g. `make_mlp` and `GraphNetBlock` from `models/meshgraphnets.py`. To
+support `[training] activation_checkpointing`, give the model an attribute
+`activation_checkpointing = False`, which the trainer sets, and run its encoders and blocks
+through `maybe_checkpointed` from the same module, as the existing models do.
+
+To support [subgraphs](../concepts/scaling.md#subgraphs) (`[training] subgraph_nodes`), give
+the model an attribute `subgraph_nodes = None`, begin `forward` with
+`if in_subgraphs(self, data): return predict_in_subgraphs(self, data)` from
+`models/partition.py`, and provide one of its two layouts: a model whose predictions depend
+only on the nodes within its message passing steps gives `message_passing_hops` and
+`forward_whole(data)`, as `models/meshgraphnets.py`; a model with a global stage between two
+such stages gives `head_hops`, `tail_hops`, `head`, `global_update` and `tail`, as
+`models/mgn_t.py`. The trainer refuses `subgraph_nodes` for a model without them.
 
 ## 2. The config (`train/config.py`)
 

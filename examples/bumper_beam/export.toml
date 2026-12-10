@@ -2,8 +2,8 @@
 # CrashDefNet — bumper beam against a pole: export
 # ============================================================
 # OpenRadioss runs of BumperBeamCrashExample (Hugging Face), with the pole remeshed by
-# utils/remesh_pole.py so that it acts through contact edges. Walk-through:
-# docs/getting-started/bumper-beam.md
+# utils/remesh_pole.py so that it acts through contact edges. Results and the whole chain:
+# docs/results/bumper-beam.md (Reproducing)
 #
 #   python utils/remesh_pole.py --out-dir datasets/BumperBeamCrashExample_remeshed/RAW_DATA
 #   python -m dataset_preprocessor.export --config examples/bumper_beam/export.toml --list-parts

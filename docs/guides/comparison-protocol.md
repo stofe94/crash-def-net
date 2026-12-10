@@ -14,7 +14,7 @@ Results are related to MeshGraphNets in two ways:
 
 | Reference | What it is | Role |
 |---|---|---|
-| Original | the published results of the MeshGraphNets paper, with world edges between all node pairs closer than r_W that are not mesh neighbours (`world_edges = "all"`; Pfaff et al. 2021, Sec. 3.1 on p. 4); taken from the paper, not reproduced here | relates results to the literature ([`compare_paper.py`](../guides/evaluation.md#compare-with-published-results)) |
+| Original | the published results of the MeshGraphNets paper, with world edges between all node pairs closer than r_W that are not mesh neighbours (`world_edges = "all"`; [Pfaff et al. 2021][pdf-pfaff2021], Sec. 3.1 on p. 4); taken from the paper, not reproduced here | relates results to the literature ([`compare_paper.py`](../guides/evaluation.md#compare-with-published-results)) |
 | Comparable baseline | MeshGraphNets in paper size, trained under this protocol with `world_edges = "self_contact_aware"` (declared variation) | the reference for new architectures, with the contact edges they use (`check_protocol.py`) |
 
 New architectures are compared with the comparable baseline. The reason is scalability:
@@ -91,8 +91,11 @@ not equalized.
 
 Machine settings are free: `data_dir`, data loading (`num_dataloader_workers`, `lazy`),
 `micro_batch_size` (gradient accumulation, the same optimizer step, see
-[training](../concepts/training.md#loss-and-optimizer-step)), `device`, `checkpoint_dir`,
-`save_every`, `log_every`.
+[training](../concepts/training.md#loss-and-optimizer-step)), `activation_checkpointing`
+and `subgraph_nodes` (the same result), the number of GPUs (the same optimizer step for a batch, see
+[several GPUs](training.md#several-gpus)), `device`, `checkpoint_dir`, `save_every`,
+`log_every`.
+`mixed_precision` changes the numerics and is part of the recipe.
 
 Memory: with `world_edges = "all"` MeshGraphNets in paper size keeps up to ~13.5 GiB of
 activations for the largest graph of this dataset, so the protocol config trains it in
@@ -136,7 +139,7 @@ orientation values; a comparison always uses your own baseline run.
 
 ## Relation to the MeshGraphNets paper
 
-Model, inputs and outputs follow Pfaff et al. (ICLR 2021) for `deforming_plate`: latent
+Model, inputs and outputs follow [Pfaff et al. (ICLR 2021)][pdf-pfaff2021] for `deforming_plate`: latent
 size 128, two-hidden-layer ReLU MLPs with LayerNorm except in the decoder, 15 message
 passing steps with residual connections and sum aggregation; node type and the
 actuator's next-step velocity as node inputs; mesh edges with u_ij, |u_ij|, x_ij, |x_ij|
@@ -152,8 +155,10 @@ Differences besides the dataset subset:
 | Gradient clipping | not mentioned | norm 1.0 |
 | Loss nodes | not specified for `deforming_plate` | all except the actuator, so the clamped nodes' stress is learned |
 | Noise | 3·10⁻³ m at stride 1 | the same absolute value at stride 4, where a step moves the nodes about four times as far: relatively weaker |
-| Contact edges | all pairs within r_W = 0.03 that are not mesh neighbours (Pfaff et al. 2021, Sec. 3.1 on p. 4; r_W: Tab. A.1 on p. 13) | protocol config: the same; comparable baseline: `self_contact_aware` |
+| Contact edges | all pairs within r_W = 0.03 that are not mesh neighbours ([Pfaff et al. 2021][pdf-pfaff2021], Sec. 3.1 on p. 4; r_W: App. A.1 on p. 13) | protocol config: the same; comparable baseline: `self_contact_aware` |
 
 A run of the protocol config is therefore "MeshGraphNets in paper configuration, trained
 briefly", not a reproduction of the paper's model; the comparable baseline differs from it
 in the contact edges as well. The paper's own results are the original reference.
+
+[pdf-pfaff2021]: https://arxiv.org/pdf/2010.03409

@@ -5,6 +5,99 @@ All notable changes to this project are documented here. The format follows
 [semantic versioning](https://semver.org/) as a guideline
 ([versioning](https://stofe94.github.io/crash-def-net/about/#versioning)).
 
+## [1.2.0] — 2026-12-10
+
+Version 1.2.0 scales training and rollout to larger meshes: graphs in subgraphs with the halo
+their predictions depend on, data-parallel training on several GPUs, activation checkpointing and
+bfloat16 for less memory per sample, export statistics in parallel and a `.vtu` output for large
+meshes. Every checkpoint records the version of the code that trained it, and the bumper beam
+tutorial walks through the design of experiments of 135 OpenRadioss runs. The method and the
+results on that design are described in a preprint
+([doi:10.5281/zenodo.25070424](https://doi.org/10.5281/zenodo.25070424)).
+
+### Added
+
+- **Preprint:** *CrashDefNet: Autoregressive Crash Prediction on Finite Element Meshes with
+  Contact and Material State in the Loop*, on [Zenodo](https://doi.org/10.5281/zenodo.25070424),
+  linked from the results of the bumper beam design of experiments, the About page, the README
+  and `CITATION.cff`.
+- **Subgraphs for graphs too large for one GPU:** `[training] subgraph_nodes` runs a graph
+  with more nodes in patches of at most that many nodes, each with the halo its predictions
+  depend on, with the same predictions and gradients as on the whole graph; in training,
+  validation and rollout, for MeshGraphNets and MGN-T (`predict/rollout.py
+  --subgraph-nodes`, key of the rollout config)
+  ([subgraphs](https://stofe94.github.io/crash-def-net/concepts/scaling/#subgraphs)).
+- **Training on several GPUs:** `torchrun --nproc_per_node=N train/train.py` trains in N
+  data-parallel processes, one per GPU; `batch_size` counts the graphs of all processes, and
+  the optimizer step equals that of one process with the same `batch_size`. Process 0
+  validates, selects, saves and logs; more processes than visible GPUs stop at the start
+  ([several GPUs](https://stofe94.github.io/crash-def-net/guides/training/#several-gpus));
+  in the Docker container `NPROC=N` starts it
+  ([Docker](https://stofe94.github.io/crash-def-net/guides/docker/#train)). Every record of
+  `history.json` holds the training time of its epoch without the validation,
+  `train_time_seconds`, the part that divides over the GPUs
+  ([history.json](https://stofe94.github.io/crash-def-net/reference/file-formats/#historyjson)).
+- **Less GPU memory per sample for large meshes:** `[training] activation_checkpointing`
+  recomputes the activations of every encoder, message passing and transformer block and
+  the decoder in the backward pass, and `[training] mixed_precision = "bf16"` runs the
+  training passes in bfloat16; the first layer of every edge MLP takes the node terms once
+  per node instead of once per edge, with the same weights, so checkpoints load unchanged.
+  On a GPU without bfloat16 the training warns before it starts and runs in float32 with
+  activation checkpointing. `check_protocol.py` counts `activation_checkpointing` and
+  `subgraph_nodes` as machine settings, `mixed_precision` as part of the recipe
+  ([memory of one sample](https://stofe94.github.io/crash-def-net/concepts/scaling/#memory-of-one-sample)).
+- **Export statistics in parallel:** `export.py --workers N` (`[large] workers` of the export
+  config) computes the statistics of the train runs in N processes, with the same result
+  ([large exports](https://stofe94.github.io/crash-def-net/guides/export/#large-and-interrupted-exports)).
+- **`.vtu` output for large meshes:** `predict/rollout.py --vtu-trajectories` writes only the
+  named trajectories and `--vtu-every k` every k-th frame and the last one (keys of the
+  rollout config); with `--animate` the animated trajectory is always written
+  ([rollout output](https://stofe94.github.io/crash-def-net/guides/rollout/#output)).
+- **Code version of a trained model:** every checkpoint stores the git commit, branch and
+  uncommitted changes of the code that trained it (`code_version`), and `rollout_info.json`
+  names them for its model (`model.training_code`); in a copy of the code without `.git`, such
+  as the Docker image, training and rollout take them from a `code_version.json` next to the
+  code, if one was written when the code was copied; checkpoints of earlier versions load as
+  before, without it (`training_code` is then null)
+  ([file formats](https://stofe94.github.io/crash-def-net/reference/file-formats/#checkpoints)).
+
+### Changed
+
+- **`self_contact_aware` lists on the device:** training and rollout compute the list of
+  node pairs connected through the material once per rest geometry, on their device, and
+  keep it there within `static_cache_mb`; the samples carry only a reference, so the
+  DataLoader workers neither compute nor send it, and the world edges of every split are
+  built on the device
+  ([loading during training](https://stofe94.github.io/crash-def-net/concepts/scaling/#loading-during-training)).
+- **Bumper beam tutorial on the design of experiments:** the tutorial walks through the 135
+  OpenRadioss runs of OpenRadioss-BumperBeam-DoE135 with `examples/bumper_beam_doe/`, from the
+  undeformed state over the whole impact
+  ([tutorial](https://stofe94.github.io/crash-def-net/getting-started/bumper-beam/)); the
+  bumper beam results page has its own commands to reproduce the run on BumperBeamCrashExample.
+- **Bumper beam DoE results:** the data section states that every test run is a new
+  combination of factor levels that also occur in training, so that the test measures
+  interpolation within the design; the comparison names the time scheme and the outputs of the
+  other models as their code example gives them, and what they report on the time schemes. It
+  places the results next to theirs in words instead of a table, as a placement and not a
+  ranking. The page adds the position error in mm, the springback of the vehicle and the time
+  of a rollout, and states by which criterion the rollout does not diverge.
+- **References:** every citation in the documentation links to the current version of the cited
+  work as a PDF, and the relative L2 position error names the evaluation script its ratio per step and
+  trajectory comes from, in the reports too; `utils/compare_paper.py` names the ± of the
+  MGN-T row as that of its table, and the deforming plate results list the contact edge rule among
+  the settings the MGN-T paper leaves open
+  ([references](https://stofe94.github.io/crash-def-net/about/#references)).
+
+### Fixed
+
+- **Training with DataLoader workers:** the workers send their batches through files in
+  shared memory, as the main process does, instead of one file descriptor per tensor; a
+  training in one process whose optimizer step holds several micro-batches stopped with
+  "Pin memory thread exited unexpectedly" (too many open files).
+- **Contact gap on large graphs on GPUs:** the node normals of the contact gap are computed in
+  chunks; on CUDA, graphs of millions of nodes stopped with "CUSOLVER_STATUS_INVALID_VALUE" in
+  the graph building of training and rollout.
+
 ## [1.1.0] — 2026-11-24
 
 Version 1.1.0 predicts new designs from their initial state and deck, after checking whether
@@ -683,7 +776,7 @@ benchmark.
   for the results: they are predictions of learned models, no substitute for validated
   crash simulation or physical testing, and the software comes without warranty.
 
-[Unreleased]: https://github.com/stofe94/crash-def-net/compare/v1.1.0...HEAD
+[1.2.0]: https://github.com/stofe94/crash-def-net/releases/tag/v1.2.0
 [1.1.0]: https://github.com/stofe94/crash-def-net/releases/tag/v1.1.0
 [1.0.0]: https://github.com/stofe94/crash-def-net/releases/tag/v1.0.0
 [0.4.0]: https://github.com/stofe94/crash-def-net/releases/tag/v0.4.0

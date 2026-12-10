@@ -38,13 +38,15 @@ rollout: ``rollouts/<YYYYMMDD_HHMMSS>_<training run>_<checkpoint>_<split>/``
   of dataset.db — the SHA-256 of the file for exports before format v4 —, the
   SHA-256 of normalizer.json and where the normalizer came from, split,
   trajectories, check against the dataset the model was trained on), options,
-  command line, git commit, versions, results;
+  command line, git commit of the rollout and of the training (``training_code``),
+  versions, results;
 - ``<split>_rollout_summary.json``: the metrics of the MGN-T paper
   (``rollout_metrics``: RMSE-1, RMSE-all and R-RMSE of position and, if the
   dataset predicts it, the stress; see ``_RolloutMetrics``) plus normalized MSE, RMSE/MAE per target field, position
   RMSE, the RMS displacement of the ground truth (its scale) and the relative L2
   position error (``position_rel_l2``: ||x_pred - x_true|| / ||x_true|| over the nodes
-  and their coordinates, as in Nabian et al., arXiv:2510.15201), the length error of the
+  and their coordinates, per step and trajectory as in the evaluation script of the
+  PhysicsNeMo crash example), the length error of the
   mesh edges and, with free rigid bodies, their position and velocity errors
   (``_structure_errors``), each per step,
   for every trajectory and as the mean over them. The metrics are in SI, whatever
@@ -85,9 +87,12 @@ import sys
 import time
 from collections import defaultdict
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
+# Written next to the code when it is uploaded to a machine without git (the Docker image has no
+# .git): the commit, branch and uncommitted changes of the uploaded code, as git_state returns them.
+CODE_VERSION_FILE = _REPO_ROOT / "code_version.json"
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
@@ -131,8 +136,11 @@ ROLLOUT_CONFIG_KEYS = {
     "rollout.max_steps": "max_steps",
     "rollout.device": "device",
     "rollout.export_vtu": "export_vtu",
+    "rollout.vtu_trajectories": "vtu_trajectories",
+    "rollout.vtu_every": "vtu_every",
     "rollout.one_step": "one_step",
     "rollout.lazy": "lazy",
+    "rollout.subgraph_nodes": "subgraph_nodes",
     "evaluation.enabled": "evaluate",
     "evaluation.output_dir": "evaluation_output_dir",
     "animation.enabled": "animate",
@@ -236,18 +244,25 @@ class RolloutRunner:
     def run(self, split: str = "test", max_sequences: Optional[int] = None,
             max_steps: Optional[int] = None, export_vtu: bool = False,
             verbose: bool = True, one_step: bool = False,
-            start_frame: Optional[int] = None, end_frame: Optional[int] = None) -> Dict:
+            start_frame: Optional[int] = None, end_frame: Optional[int] = None,
+            vtu_trajectories: Optional[Sequence[str]] = None, vtu_every: int = 1,
+            sequence_ids: Optional[Sequence[str]] = None, write_summary: bool = True) -> Dict:
         """Roll out every sequence of ``split``; returns the summary dict.
 
         ``max_sequences`` / ``max_steps`` limit the number of trajectories and
         the steps per trajectory; ``start_frame`` / ``end_frame`` (raw frames of the run,
         of the dataset) start from the ground truth of a later frame and end earlier
-        than the dataset's samples. ``export_vtu`` needs ``output_dir``.
+        than the dataset's samples. ``export_vtu`` needs ``output_dir``; it writes the
+        trajectories ``vtu_trajectories`` (None: all), every ``vtu_every``-th frame of
+        the dataset and the last one. ``sequence_ids`` rolls out only these
+        trajectories; ``write_summary=False`` leaves the summary file alone.
         ``one_step`` adds the one-step (teacher-forced) rollout metrics RMSE-1,
         at the cost of a second model call per step.
         """
         if export_vtu and self.output_dir is None:
             raise ValueError("export_vtu needs an output_dir")
+        if vtu_every < 1:
+            raise ValueError(f"vtu_every must be >= 1, got {vtu_every}")
         dataset = self._dataset(split, with_cells=export_vtu)
         if self.expected_node_names and dataset.node_feature_names != self.expected_node_names:
             raise ValueError(
@@ -258,7 +273,17 @@ class RolloutRunner:
         offset = initial - dataset.initial_frame   # samples before the initial state
         sequences = [(sequence_id, indices[offset:offset + last - initial])
                      for sequence_id, indices in list(dataset.sequences().items())[:max_sequences]]
+        unknown = sorted((set(vtu_trajectories or []) | set(sequence_ids or []))
+                         - set(dataset.sequences()))
+        if unknown:
+            raise ValueError(f"no trajectories {unknown} in split {split!r} "
+                             f"(e.g. {list(dataset.sequences())[:3]})")
+        if sequence_ids is not None:
+            sequences = [item for item in sequences if item[0] in set(sequence_ids)]
         export_vtu = export_vtu and self._pyvista_available()
+        # Which .vtu files to write: trajectories, frames of the dataset (the last always).
+        self._vtu_trajectories = None if vtu_trajectories is None else set(vtu_trajectories)
+        self._vtu_every = vtu_every
 
         log = logger.info if verbose else logger.debug
         log(f"Rollout of {len(sequences)} sequence(s) of split {split!r} from {self.db_path}")
@@ -297,7 +322,7 @@ class RolloutRunner:
             summary.update(ground_truth=False, sequences={
                 sequence_id: {"num_predicted_steps": result["num_predicted_steps"]}
                 for sequence_id, result in sequence_results.items()})
-        if self.output_dir is not None:
+        if self.output_dir is not None and write_summary:
             self.output_dir.mkdir(parents=True, exist_ok=True)
             summary_path = self.output_dir / f"{split}_rollout_summary.json"
             with open(summary_path, "w", encoding="utf-8") as f:
@@ -359,7 +384,7 @@ class RolloutRunner:
             sizes = [sample.num_nodes for sample in samples]
             # World edges on the device: from the ground truth only where the model
             # sees it (one_step, the initial state), else rebuilt from the prediction below.
-            data = Batch.from_data_list(samples).to(self.device)
+            data = dataset.to_device(Batch.from_data_list(samples), self.device)
             target = self.normalizer.denormalize(data.y, "target")
             true_pos = data.world_pos
             free = free_node_mask(data.x)
@@ -395,11 +420,14 @@ class RolloutRunner:
                 pos = start_pos = true_pos
                 if export_vtu:   # the given frames, so that the results start with the run
                     for (sequence_id, indices), sample in zip(group, samples):
+                        if not self._vtu_wanted(sequence_id):
+                            continue
                         given_pos, given_target = dataset.initial_state(indices[0], initial)
                         for frame in range(len(given_pos)):
-                            self._export_vtu(split, sequence_id, dataset.raw_frames[frame],
-                                             sample, given_pos[frame], given_pos[frame],
-                                             given_target[frame], given_target[frame])
+                            if self._vtu_frame(frame, initial + num_steps):
+                                self._export_vtu(split, sequence_id, dataset.raw_frames[frame],
+                                                 sample, given_pos[frame], given_pos[frame],
+                                                 given_target[frame], given_target[frame])
                 if single is None:
                     add_world_edges(data, self.normalizer, dataset.contact_radius)
                     prediction = self.normalizer.denormalize(self.model(data), "target")
@@ -442,18 +470,23 @@ class RolloutRunner:
             if stress is not None:
                 totals.add("stress_all", (prediction - target)[:, stress] * stress_si,
                           data.batch, stress_sizes)
-            if export_vtu:
+            if export_vtu and self._vtu_frame(initial + step + 1, initial + num_steps):
                 bounds = np.cumsum([0] + sizes)
                 for (sequence_id, _), sample, a, b in zip(group, samples, bounds[:-1],
                                                           bounds[1:]):
-                    self._export_vtu(split, sequence_id, dataset.raw_frames[initial + step + 1],
-                                     sample, next_pos[a:b], true_next[a:b], prediction[a:b],
-                                     target[a:b])
+                    if self._vtu_wanted(sequence_id):
+                        self._export_vtu(split, sequence_id,
+                                         dataset.raw_frames[initial + step + 1], sample,
+                                         next_pos[a:b], true_next[a:b], prediction[a:b],
+                                         target[a:b])
             prev_prediction, prev_next = prediction, next_pos
         if export_vtu:
+            written = [frame for index, frame in enumerate(
+                dataset.raw_frames[:initial + num_steps + 1])
+                if self._vtu_frame(index, initial + num_steps)]
             for sequence_id, _ in group:
-                self._write_vtu_series(split, sequence_id,
-                                       dataset.raw_frames[:initial + num_steps + 1])
+                if self._vtu_wanted(sequence_id):
+                    self._write_vtu_series(split, sequence_id, written)
 
         errors = (torch.stack(step_errors).cpu().numpy() if step_errors
                   else np.zeros((0, len(_step_rows(names)), num_graphs)))
@@ -481,7 +514,7 @@ class RolloutRunner:
                 world_edge_exclude_distance=self.world_edge_exclude_distance,
                 world_edge_exclude_hops=self.world_edge_exclude_hops,
                 static_cache_mb=self.static_cache_mb, build_world_edges=False,
-                features=self.features)
+                exclusion_on_device=True, features=self.features)
         return self._datasets[key]
 
     @staticmethod
@@ -533,6 +566,14 @@ class RolloutRunner:
         out = self.output_dir / split / str(sequence_id)
         out.mkdir(parents=True, exist_ok=True)
         mesh.save(str(out / f"t{frame:04d}.vtu"))
+
+    def _vtu_wanted(self, sequence_id: str) -> bool:
+        return self._vtu_trajectories is None or sequence_id in self._vtu_trajectories
+
+    def _vtu_frame(self, index: int, last: int) -> bool:
+        """Whether frame ``index`` of the dataset gets a .vtu: every ``vtu_every``-th and
+        the last one of the rollout."""
+        return index % self._vtu_every == 0 or index == last
 
     def _write_vtu_series(self, split, sequence_id, frames: List[int]) -> None:
         """``<trajectory>.vtu.series`` next to the .vtu files: ParaView opens the
@@ -728,8 +769,9 @@ class _StepMetrics:
             # since the initial state, the last exact positions; same nodes and norm: the
             # position error of a prediction in which nothing moves, the scale of position_rmse
             "displacement_rms_per_step": self._per_step(self.displacement_rms),
-            # relative L2 position error per step, mean over the sequences, and its mean
-            # over the steps, as in Nabian et al. (arXiv:2510.15201); depends on the origin
+            # relative L2 position error per step (per sequence as in the evaluation script
+            # of the PhysicsNeMo crash example), mean over the sequences, and its mean over
+            # the steps; depends on the origin
             "position_rel_l2_per_step": self._per_step(self.position_rel_l2),
             "position_rel_l2": (float(np.mean(self._per_step(self.position_rel_l2)))
                                 if self.position_rel_l2 else float("nan")),
@@ -862,7 +904,7 @@ class _RolloutSums:
 
 
 def format_rollout_metrics(metrics: Dict, stress_unit: str = SI_STRESS) -> List[str]:
-    """Log lines in the units of the paper tables: q x1e-3 m, stress x1e3 Pa, R-RMSE %;
+    """Log lines in the units of the MGN-T paper (v3, Tab. 5): q x1e-3 m, stress x1e3 Pa, R-RMSE %;
     the stress of data in MPa or GPa in that unit (``utils.units.stress_display``)."""
     factor, unit = stress_display(stress_unit)
     scale = {"q": (1e3, "e-3 m"), "stress": (factor, "e3 Pa" if unit == "kPa" else unit)}
@@ -895,7 +937,7 @@ def _log_summary(summary: Dict, vtu_dir: Optional[Path], stress_unit: str = SI_S
             logger.info(f"  .vtu files: {vtu_dir}")
         return
     logger.info(f"Rollout of {summary['num_sequences']} sequence(s):")
-    logger.info("  rollout metrics (as defined in MGN-T v4, Tab. 3; ± = standard error over trajectories):")
+    logger.info("  rollout metrics (as defined in MGN-T v4, App. A; ± = standard error over trajectories):")
     for line in format_rollout_metrics(summary["rollout_metrics"], stress_unit):
         logger.info(line)
     logger.info(f"  normalized MSE (mean over steps): {summary['mean_mse_normalized']:.6f}")
@@ -995,8 +1037,9 @@ def _dataset_record(path: Path) -> Dict:
     return {**_file_record(path, sha256=False), "fingerprint": fingerprint}
 
 
-def _git_state() -> Dict:
-    """Commit and uncommitted changes of the code that ran (None outside a git checkout)."""
+def git_state() -> Dict:
+    """Commit and uncommitted changes of the code that runs; without a git checkout those of
+    ``CODE_VERSION_FILE`` (``"source": "code_version.json"``), else ``{"commit": None}``."""
     def git(*args):
         try:
             result = subprocess.run(["git", "-C", str(_REPO_ROOT), *args], capture_output=True,
@@ -1006,7 +1049,11 @@ def _git_state() -> Dict:
         return result.stdout.rstrip() if result.returncode == 0 else None
     commit = git("rev-parse", "HEAD")
     if commit is None:            # e.g. in the Docker image, which has no .git
-        return {"commit": None}
+        try:
+            with open(CODE_VERSION_FILE, encoding="utf-8") as f:
+                return {**json.load(f), "source": CODE_VERSION_FILE.name}
+        except (OSError, ValueError):
+            return {"commit": None}
     changed = git("status", "--porcelain", "--untracked-files=no") or ""
     return {"commit": commit, "branch": git("rev-parse", "--abbrev-ref", "HEAD"),
             "uncommitted_changes": changed.splitlines()}
@@ -1044,6 +1091,8 @@ def _rollout_info(args, trained, checkpoint: Path, data_dir: Path) -> Dict:
             "architecture": trained.config.architecture,
             "parameters": count_parameters(trained.model),
             "training_config": trained.config.to_dict(),
+            # git state of the code that trained the model (None for older checkpoints)
+            "training_code": trained.code_version,
         },
         "data": {
             "data_dir": str(data_dir),
@@ -1067,9 +1116,10 @@ def _rollout_info(args, trained, checkpoint: Path, data_dir: Path) -> Dict:
                if prediction else {}),
         },
         "settings": {"device": str(trained.device), "export_vtu": args.export_vtu,
+                     "vtu_trajectories": args.vtu_trajectories, "vtu_every": args.vtu_every,
                      "one_step": args.one_step, "config_file": args.config,
                      "evaluate": args.evaluate, "animate": args.animate},
-        "environment": {"git": _git_state(), "host": platform.node(),
+        "environment": {"git": git_state(), "host": platform.node(),
                         "python": platform.python_version(), "torch": torch.__version__,
                         "torch_geometric": torch_geometric.__version__},
     }
@@ -1116,12 +1166,23 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--export-vtu", action=argparse.BooleanOptionalAction, default=True,
                         help="write one .vtu per step (prediction / ground truth / error); "
                              "needs pyvista")
+    parser.add_argument("--vtu-trajectories", nargs="+", default=None,
+                        help="with --export-vtu: only these trajectories, e.g. test_traj0136 "
+                             "(default: all); with --animate the animated one is always "
+                             "written")
+    parser.add_argument("--vtu-every", type=int, default=1,
+                        help="with --export-vtu: every k-th frame of the dataset, and the "
+                             "last one")
     parser.add_argument("--one-step", action=argparse.BooleanOptionalAction, default=True,
                         help="also compute the one-step rollout metrics RMSE-1 (a second "
                              "model call per step)")
     parser.add_argument("--lazy", action=argparse.BooleanOptionalAction, default=None,
                         help="read the frames from dataset.db on access instead of loading "
                              "the split (default: as in the training)")
+    parser.add_argument("--subgraph-nodes", type=int, default=None,
+                        help="run graphs with more nodes in subgraphs of at most this many "
+                             "nodes with their halos, with the same predictions; 0: whole "
+                             "graphs (default: as in the training)")
     parser.add_argument("--evaluate", action=argparse.BooleanOptionalAction, default=False,
                         help="evaluate the run on this rollout right after it "
                              "(utils/evaluate_run.py)")
@@ -1188,6 +1249,7 @@ def main(argv=None) -> int:
                 setattr(args, option, False)
         args.one_step = False   # nothing to compare with
 
+    from models.partition import set_subgraph_nodes
     from train.trainer import describe_config_source, load_trained_model
 
     evaluate_run = None
@@ -1207,6 +1269,8 @@ def main(argv=None) -> int:
 
     checkpoint, data_dir = Path(args.checkpoint), Path(args.data_dir)
     trained = load_trained_model(str(checkpoint), device=args.device, data_dir=str(data_dir))
+    if args.subgraph_nodes is not None:   # this machine's, instead of the training's
+        set_subgraph_nodes(trained.model, args.subgraph_nodes)
     output_dir = (_check_output_dir(Path(args.output_dir)) if args.output_dir
                   else _new_output_dir(checkpoint, trained.epoch, args.split))
     _setup_logging(output_dir)
@@ -1225,10 +1289,22 @@ def main(argv=None) -> int:
     start = time.time()
     try:
         runner = RolloutRunner.from_trained(trained, str(data_dir), output_dir, lazy=args.lazy)
+        vtu = args.vtu_trajectories
+        if vtu is not None and args.animate and args.animation_trajectory:
+            vtu = sorted(set(vtu) | {args.animation_trajectory})
+        window = dict(start_frame=info["data"]["start_frame"], end_frame=info["data"]["end_frame"])
         summary = runner.run(split=args.split, max_sequences=args.max_sequences,
                              max_steps=args.max_steps, export_vtu=args.export_vtu,
-                             one_step=args.one_step, start_frame=info["data"]["start_frame"],
-                             end_frame=info["data"]["end_frame"])
+                             one_step=args.one_step, vtu_trajectories=vtu,
+                             vtu_every=args.vtu_every, **window)
+        if vtu is not None and args.animate and not args.animation_trajectory:
+            # The trajectory at the median is known only now: its .vtu files, once more.
+            median = median_trajectory(summary)
+            if median not in vtu:
+                logger.info(f"Rollout of {median} once more for the .vtu files of the animation")
+                runner.run(split=args.split, max_steps=args.max_steps, export_vtu=True,
+                           vtu_every=args.vtu_every, sequence_ids=[median], verbose=False,
+                           write_summary=False, **window)
     except BaseException as error:
         info.update(status="failed", error=repr(error))
         raise

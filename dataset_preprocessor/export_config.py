@@ -62,6 +62,7 @@ EXPORT_CONFIG_KEYS = {
     "features.edges": "edge_fields",
     "large.block_mb": "block_mb",
     "large.edge_stats_stride": "edge_stats_stride",
+    "large.workers": "workers",
 }
 COMPONENTS_SECTION = "components"
 

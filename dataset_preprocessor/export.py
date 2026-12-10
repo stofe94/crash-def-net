@@ -39,6 +39,9 @@ Large data
   mesh edges once.
 * ``--edge-stats-stride k`` fits the mesh and world edge statistics, which
   need a contact search per frame, on every k-th sample only.
+* ``--workers N`` computes the statistics of the train runs, most of the export's time,
+  in N processes that read the runs a second time; this process keeps reading and
+  writing them in their order and merges the statistics in that order.
 * ``info.fingerprint`` identifies the content (SHA-256 over the export
   settings and per-trajectory hashes of all blobs, computed while writing), so
   that a rollout need not hash the whole file.
@@ -152,6 +155,7 @@ EXPORT_DEFAULTS = dict(
     resume=False,                                  # continue an interrupted export
     edge_stats_stride=1,                           # edge statistics of every k-th sample
     block_mb=1024,                                 # frames of a run read per block
+    workers=1,                                     # processes for the train statistics
 )
 # Full set at stride 10 (~95 MB):
 #   python -m dataset_preprocessor.export \
@@ -454,6 +458,29 @@ class _RunningMoments:
         self.m2 += batch_m2 + delta ** 2 * (self.count * n / total)
         self.count = total
 
+    def merge(self, other: "_RunningMoments") -> None:
+        """Fold in the moments of other rows (pairwise update of Chan et al.), as if their
+        rows had been added here: equal to adding them up to float64 rounding."""
+        if other.count == 0:
+            return
+        if self.counts is not None or other.counts is not None:
+            mine = self.counts if self.counts is not None else torch.full_like(
+                self.mean, float(self.count))
+            theirs = other.counts if other.counts is not None else torch.full_like(
+                other.mean, float(other.count))
+            total = mine + theirs
+            weight = theirs / total.clamp_min(1)
+            delta = other.mean - self.mean
+            self.mean = self.mean + delta * weight
+            self.m2 = self.m2 + other.m2 + delta ** 2 * mine * weight
+            self.counts = total
+        else:
+            total = self.count + other.count
+            delta = other.mean - self.mean
+            self.mean = self.mean + delta * (other.count / total)
+            self.m2 = self.m2 + other.m2 + delta ** 2 * (self.count * other.count / total)
+        self.count += other.count
+
     def mean_std(self, name: str, unbiased: bool, min_std: float, min_count: int = 2):
         """(mean, std) as float32 arrays; std below ``min_std`` becomes 1."""
         if self.count < min_count:
@@ -627,11 +654,25 @@ class NormalizerFitter:
             self._world.add(world_edge_attr)
         current["next_sample"] += current_pos.shape[0]
 
+    def states(self) -> Dict[str, Tuple[int, bytes, bytes]]:
+        """The running moments by group, for ``save`` and ``merge_states``."""
+        return {name: getattr(self, attribute).state()
+                for name, attribute in self._GROUPS.items()
+                if getattr(self, attribute) is not None}
+
+    def merge_states(self, states: Dict[str, Tuple[int, bytes, bytes]]) -> None:
+        """Fold in the moments of other trajectories (``states`` of another fitter)."""
+        for name, state in states.items():
+            other = _RunningMoments.from_state(*state)
+            mine = getattr(self, self._GROUPS[name])
+            if mine is None:
+                setattr(self, self._GROUPS[name], other)
+            else:
+                mine.merge(other)
+
     def save(self, conn: sqlite3.Connection) -> None:
         """Store the running moments in the ``moments`` table."""
-        rows = [(name, *getattr(self, attribute).state())
-                for name, attribute in self._GROUPS.items()
-                if getattr(self, attribute) is not None]
+        rows = [(name, *state) for name, state in self.states().items()]
         conn.executemany("INSERT OR REPLACE INTO moments VALUES (?, ?, ?, ?)", rows)
 
     def restore(self, conn: sqlite3.Connection) -> None:
@@ -1010,6 +1051,31 @@ def _describe_components(traj: RawTrajectory) -> str:
                      + [f"  left out: {', '.join(traj.left_out) or 'none'}"])
 
 
+def _statistics_worker_init(threads: int) -> None:
+    """A worker of the parallel statistics: its share of the cores."""
+    torch.set_num_threads(threads)
+
+
+def _run_statistics(job: Dict) -> Dict[str, Tuple[int, bytes, bytes]]:
+    """Statistics of one train run, in a worker process (``workers`` > 1): the run is read
+    and prepared as ``write_dataset`` does, with the names of the first run, and folded into
+    a fitter of its own; returns its moments (``NormalizerFitter.states``)."""
+    (source, read), = raw_runs(job["raw_format"], job["raw_dir"], [job["run"]], job["frames"],
+                               job["reader_options"], job["block_bytes"])
+    traj = replace(read())
+    traj.globals = _run_parameters(traj.globals, source, job["run_table"],
+                                   job["global_features"])
+    _mark_missing_features(traj, job["static_names"], _fields_given(traj), job["prev_inputs"])
+    edge_values, _ = _edge_values(traj, job["edge_static_names"])
+    fitter = NormalizerFitter(**job["fitter"])
+    fitter.global_names, fitter.static_names = job["global_names"], job["static_names"]
+    fitter.edge_static_names, fitter.field_names = job["edge_static_names"], job["field_names"]
+    fitter.start(traj, None, edge_values)
+    for world_pos, stress in traj.blocks():
+        fitter.add_frames(world_pos, stress)
+    return fitter.states()
+
+
 def write_dataset(
     raw_dir: str,
     out_dir: str,
@@ -1038,6 +1104,7 @@ def write_dataset(
     export_config: Optional[Dict] = None,
     initial_state: Optional[InitialState] = None,
     contact_gap: bool = False,
+    workers: int = 1,
 ) -> Dict[str, str]:
     """Write ``dataset.db``, ``normalizer.json`` and ``metadata.json`` to ``out_dir``.
 
@@ -1061,8 +1128,13 @@ def write_dataset(
     only the first state of every run is read. An existing ``dataset.db`` is
     replaced, or with
     ``resume`` continued (see the module docstring); ``progress`` receives one
-    line per run. Returns the paths of the three files.
+    line per run. ``workers`` > 1 computes the statistics of the train runs in that many
+    processes, which read the runs a second time, while this process reads and writes them
+    in their order; the statistics are merged in that order, equal to those of one process
+    up to float64 rounding. Returns the paths of the three files.
     """
+    if workers < 1:
+        raise ValueError(f"workers must be >= 1, got {workers}")
     if raw_format not in RAW_FORMATS:
         raise ValueError(f"raw_format must be one of {RAW_FORMATS}, got {raw_format!r}")
     if length_unit not in LENGTH_UNITS or stress_unit not in STRESS_UNITS:
@@ -1204,6 +1276,35 @@ def write_dataset(
     runs = [(name, position) for name, positions in selection.values() for position in positions]
     read_frames = [0] if initial_state is not None else frames
     num_read, seen = 0, set()
+    # Parallel statistics (workers > 1): one job per train run still to export, submitted a
+    # few runs ahead of the one being written, with the names of the first run.
+    parallel = workers > 1 and initial_state is None
+    pool, futures = None, {}
+    train_range = range(splits["train"]["start"], splits["train"]["start"] + splits["train"]["count"])
+    queue = [index for index in train_range if index not in done]
+
+    def submit_ahead() -> None:
+        nonlocal pool
+        if pool is None:
+            import multiprocessing
+            from concurrent.futures import ProcessPoolExecutor
+            pool = ProcessPoolExecutor(
+                workers, mp_context=multiprocessing.get_context("spawn"),
+                initializer=_statistics_worker_init,
+                initargs=(max(1, (os.cpu_count() or 1) // workers),))
+        common = dict(raw_format=raw_format, raw_dir=raw_dir, frames=read_frames,
+                      reader_options=reader_options, block_bytes=block_bytes,
+                      run_table=run_table, global_features=global_features,
+                      static_names=static_names, edge_static_names=edge_static_names,
+                      global_names=global_names, field_names=field_names,
+                      prev_inputs=bool(history and prev_stress),
+                      fitter=dict(contact_radius=contact_radius, history=history,
+                                  prev_stress=prev_stress, edge_stats_stride=edge_stats_stride,
+                                  first_frame=0, contact_gap=contact_gap))
+        while queue and len(futures) < 2 * workers:
+            index = queue.pop(0)
+            futures[index] = pool.submit(_run_statistics, {**common, "run": runs[index]})
+
     try:
         for index, (source, read) in enumerate(raw_runs(raw_format, raw_dir, runs, read_frames,
                                                         reader_options, block_bytes)):
@@ -1267,11 +1368,14 @@ def write_dataset(
                 wall_columns = traj.walls.shape[1]
             split = next(name for name, r in splits.items()
                          if r["start"] <= index < r["start"] + r["count"])
+            if parallel and split == "train":   # the names of the first run are known now
+                submit_ahead()
             with conn:   # one transaction per run: the run and the statistics, or nothing
                 _insert_trajectory(conn, index, split, source, traj, len(frames), meshes,
                                    global_names, static_names,
-                                   fitter if split == "train" else None, component_names,
-                                   with_start=bool(history), edge_values=edge_values)
+                                   fitter if split == "train" and not parallel else None,
+                                   component_names, with_start=bool(history),
+                                   edge_values=edge_values)
                 _check_duplicates(conn, index, split, source)
                 if not fields_given.all():   # only then: other exports stay as before
                     conn.execute("INSERT OR REPLACE INTO info (key, value) VALUES "
@@ -1293,6 +1397,8 @@ def write_dataset(
                                      + ([("edge_static_names", json.dumps(edge_static_names))]
                                         if edge_static_names else []))
                 if split == "train":
+                    if parallel:   # in the order of the runs, as one process folds them
+                        fitter.merge_states(futures.pop(index).result())
                     fitter.save(conn)
             if progress:
                 progress(f"  [{index + 1}/{num_trajectories}] {split:5s} {source}: "
@@ -1317,6 +1423,8 @@ def write_dataset(
             conn.execute("INSERT OR REPLACE INTO info (key, value) VALUES ('fingerprint', ?)",
                          (_fingerprint(conn),))
     finally:
+        if pool is not None:
+            pool.shutdown(cancel_futures=True)
         if conn is not None:
             conn.close()
 
@@ -1556,6 +1664,9 @@ def build_parser() -> argparse.ArgumentParser:
     large.add_argument("--edge-stats-stride", type=int, default=d["edge_stats_stride"],
                        help="fit the edge statistics (a contact search per frame) on every "
                             "k-th sample of a trajectory only; 1 = all")
+    large.add_argument("--workers", type=int, default=d["workers"],
+                       help="processes for the statistics of the train runs, which read the "
+                            "runs a second time; 1 = this process only")
     large.add_argument("--block-mb", type=float, default=d["block_mb"],
                        help="LS-DYNA / VTK: read the frames of a run in blocks of about "
                             "this size (MB), so a run need not fit into memory")
@@ -1714,6 +1825,8 @@ def main(argv=None) -> None:
         parser.error("n-train and n-val must be > 0, n-test >= 0")
     if args.edge_stats_stride < 1:
         parser.error("--edge-stats-stride must be >= 1")
+    if args.workers < 1:
+        parser.error("--workers must be >= 1")
     db_path = out_dir / "dataset.db"
     if db_path.exists() and not args.overwrite and not args.resume:
         parser.error(f"{db_path} exists — pass --overwrite to replace it or --resume to "
@@ -1737,7 +1850,7 @@ def main(argv=None) -> None:
             vtk_options=vtk_options, d3plot_options=d3plot_options,
             length_unit=args.length_unit, stress_unit=args.stress_unit,
             resume=args.resume, edge_stats_stride=args.edge_stats_stride,
-            block_mb=args.block_mb, progress=print,
+            block_mb=args.block_mb, workers=args.workers, progress=print,
             contact_pairs=contact_pairs, global_features=args.global_features,
             globals_file=str(_repo_path(args.globals_file)) if args.globals_file else None,
             export_config=export_config, contact_gap=args.contact_gap,

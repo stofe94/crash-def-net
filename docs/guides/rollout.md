@@ -21,7 +21,9 @@ start frame taken from the ground truth; `--max-steps` ends the rollout after th
 steps. So one model can be rolled out on the same dataset from different points in time.
 
 `--lazy` reads the frames from `dataset.db` on access instead of loading the split
-(default: as in the training). The normalizer and the
+(default: as in the training), and `--subgraph-nodes` runs large graphs in
+[subgraphs](../concepts/scaling.md#subgraphs) (default: as in the training, 0: whole
+graphs). The normalizer and the
 [selected features](training.md#choose-the-features) come from the checkpoint. The rollout
 checks that the dataset has the features the model was trained with, and warns if its
 export settings (e.g. the stride) differ from those of the training dataset. Every
@@ -71,10 +73,10 @@ Every call writes into a folder of its own and never overwrites an earlier rollo
 
 | File | Content |
 |---|---|
-| `rollout_info.json` | checkpoint, dataset, options, command line, git commit, package versions, status, duration, metrics |
+| `rollout_info.json` | checkpoint, dataset, options, command line, git commit of the rollout and of the training, package versions, status, duration, metrics |
 | `<split>_rollout_summary.json` | the errors per step, for every trajectory and as their mean ([metrics](../concepts/metrics.md)) |
 | `rollout.log` | log of the run |
-| `<split>/<trajectory>/tNNNN.vtu` | per frame, named by its raw frame of the run: predicted mesh with prediction, ground truth and error as point data; the frames up to the initial state are ground truth, error 0 (needs pyvista; skip with `--no-export-vtu`) |
+| `<split>/<trajectory>/tNNNN.vtu` | per frame, named by its raw frame of the run: predicted mesh with prediction, ground truth and error as point data; the frames up to the initial state are ground truth, error 0 (needs pyvista; skip with `--no-export-vtu`). For large meshes, `--vtu-trajectories` writes only the named trajectories and `--vtu-every k` every k-th frame and the last one; with `--animate` the animated trajectory is always written |
 | `<split>/<trajectory>/<trajectory>.vtu.series` | opens the whole trajectory in ParaView as a time series (time = raw frame of the run) |
 
 Details of the JSON files: [file formats](../reference/file-formats.md#rollout-folder).

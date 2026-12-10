@@ -7,7 +7,7 @@
 # own prediction of the step before instead of the ground truth, as in the rollout. The
 # settings of the published results (docs/results/bumper-beam.md): 80 epochs, batch 4,
 # ~3 h 20 min on one NVIDIA RTX A4000 (16 GB), GPU memory ~7.3 GB.
-# Walk-through: docs/getting-started/bumper-beam.md
+# Whole chain: docs/results/bumper-beam.md (Reproducing)
 #
 #   python train/train.py --config examples/bumper_beam/train.toml
 #

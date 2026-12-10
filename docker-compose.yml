@@ -19,6 +19,7 @@ services:
       DATA_DIR: "/data"
       CONFIG: "${CONFIG:-examples/quick_start/train.toml}"   # selectable in .env, e.g. configs/my_run.toml
       DEVICE: "auto"         # overrides [training].device of the TOML
+      NPROC: "${NPROC:-1}"   # training processes, one per GPU; > 1 starts torchrun
       # Against memory fragmentation: the number of contact edges varies per
       # sample, otherwise the reserved VRAM grows towards the worst case.
       PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"

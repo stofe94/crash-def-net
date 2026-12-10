@@ -46,6 +46,14 @@ Input (PyG ``Data``)
 Edges point sender = ``index[0]`` -> receiver = ``index[1]``; messages are
 aggregated at the receiver.
 
+Memory: with more edges than nodes, the first layer of an edge MLP takes the sender and
+receiver terms once per node and gathers them, instead of concatenating the node latents
+of every edge (the same result with the same weights). ``activation_checkpointing``
+(set by the trainer, not stored) recomputes the activations of every encoder, block and
+the decoder in the backward pass instead of storing them. ``subgraph_nodes`` (set by
+trainer and rollout, not stored) runs larger graphs in subgraphs with the same result
+(``models/partition.py``).
+
 The attribute names (``node_encoder``, ``processor``, ...) are the keys of the
 saved ``state_dict``; renaming them breaks existing checkpoints.
 """
@@ -54,6 +62,10 @@ from typing import List, Optional, Tuple
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
+
+from models.partition import in_subgraphs, predict_in_subgraphs
 
 AGGREGATIONS = ("sum", "mean")
 
@@ -93,6 +105,49 @@ def aggregate_at_receivers(edge_latents: torch.Tensor, receivers: torch.Tensor,
         count.index_add_(0, receivers, edge_latents.new_ones(receivers.shape[0]))
         out = out / count.clamp(min=1).unsqueeze(-1)
     return out
+
+
+def maybe_checkpointed(enabled: bool, fn, *args):
+    """``fn(*args)``; with ``enabled`` and gradients, its activations are recomputed in the
+    backward pass instead of stored (activation checkpointing)."""
+    if enabled and torch.is_grad_enabled():
+        return checkpoint(fn, *args, use_reentrant=False)
+    return fn(*args)
+
+
+def set_activation_checkpointing(model: nn.Module, enabled: bool) -> int:
+    """Switch activation checkpointing of every model in ``model`` (also behind a wrapper
+    such as ``ResidualTargetModel``); returns how many support it."""
+    supporting = [module for module in model.modules()
+                  if hasattr(module, "activation_checkpointing")]
+    for module in supporting:
+        module.activation_checkpointing = enabled
+    return len(supporting)
+
+
+def edge_update(edge_fn: nn.Sequential, nodes: torch.Tensor, edge_latents: torch.Tensor,
+                index: torch.Tensor, globals_: Optional[torch.Tensor] = None,
+                graph: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """``edge_fn`` of [sender, receiver, edge (, global)] latents for every edge -> (E, D).
+
+    With more edges than nodes, the first layer is applied to the node latents once per
+    node and its sender and receiver terms are gathered: the same result with the same
+    weights, without the (E, 3D) input in memory. Otherwise the inputs are concatenated.
+    """
+    senders, receivers = index[0], index[1]
+    if edge_latents.shape[0] <= nodes.shape[0]:
+        inputs = [nodes[senders], nodes[receivers], edge_latents]
+        if globals_ is not None:
+            inputs.append(globals_[graph[receivers]])
+        return edge_fn(torch.cat(inputs, dim=-1))
+    first, width = edge_fn[0], nodes.shape[-1]
+    weight = first.weight   # columns: sender, receiver, edge (, global) latents
+    hidden = (F.linear(nodes, weight[:, :width])[senders]
+              + F.linear(nodes, weight[:, width:2 * width])[receivers]
+              + F.linear(edge_latents, weight[:, 2 * width:3 * width], first.bias))
+    if globals_ is not None:
+        hidden = hidden + F.linear(globals_, weight[:, 3 * width:])[graph[receivers]]
+    return edge_fn[1:](hidden)
 
 
 def graph_index(data, num_nodes: int) -> torch.Tensor:
@@ -140,13 +195,8 @@ class GraphNetBlock(nn.Module):
         """
         if (globals_ is not None) != self.use_globals:
             raise ValueError("global latents are needed exactly when the block has use_globals")
-        edge_updates = []
-        for edge_fn, (edge_latents, index) in zip(self.edge_fns, edge_sets):
-            senders, receivers = index[0], index[1]
-            inputs = [nodes[senders], nodes[receivers], edge_latents]
-            if globals_ is not None:
-                inputs.append(globals_[graph[receivers]])
-            edge_updates.append(edge_fn(torch.cat(inputs, dim=-1)))
+        edge_updates = [edge_update(edge_fn, nodes, edge_latents, index, globals_, graph)
+                        for edge_fn, (edge_latents, index) in zip(self.edge_fns, edge_sets)]
 
         messages = [aggregate_at_receivers(update, index[1], nodes.shape[0], self.aggregation)
                     for update, (_, index) in zip(edge_updates, edge_sets)]
@@ -170,14 +220,17 @@ class GraphNetBlock(nn.Module):
 
 
 def run_blocks(blocks, nodes: torch.Tensor, edge_sets: List[EdgeSet],
-               globals_: Optional[torch.Tensor] = None, graph: Optional[torch.Tensor] = None
+               globals_: Optional[torch.Tensor] = None, graph: Optional[torch.Tensor] = None,
+               checkpointing: bool = False
                ) -> Tuple[torch.Tensor, List[EdgeSet], Optional[torch.Tensor]]:
-    """Apply the ``GraphNetBlock``s in turn, with global latents if given."""
+    """Apply the ``GraphNetBlock``s in turn, with global latents if given; with
+    ``checkpointing`` each block's activations are recomputed in the backward pass."""
     for block in blocks:
         if globals_ is None:
-            nodes, edge_sets = block(nodes, edge_sets)
+            nodes, edge_sets = maybe_checkpointed(checkpointing, block, nodes, edge_sets)
         else:
-            nodes, edge_sets, globals_ = block(nodes, edge_sets, globals_, graph)
+            nodes, edge_sets, globals_ = maybe_checkpointed(checkpointing, block, nodes,
+                                                            edge_sets, globals_, graph)
     return nodes, edge_sets, globals_
 
 
@@ -227,23 +280,40 @@ class MeshGraphNets(nn.Module):
         ])
         self.decoder = make_mlp(latent_size, output_dim, latent_size, num_mlp_layers,
                                 layer_norm=False)
+        self.activation_checkpointing = False   # set by the trainer; not in the state_dict
+        self.subgraph_nodes = None   # set by trainer and rollout (models/partition.py)
+
+    @property
+    def message_passing_hops(self) -> int:
+        """Hops a prediction depends on: one per processor block."""
+        return len(self.processor)
 
     def forward(self, data) -> torch.Tensor:
-        nodes = self.node_encoder(data.x)
-        edge_sets = [(self.mesh_edge_encoder(data.edge_attr), data.edge_index)]
+        if in_subgraphs(self, data):
+            return predict_in_subgraphs(self, data)
+        return self.forward_whole(data)
+
+    def forward_whole(self, data) -> torch.Tensor:
+        """The prediction on the whole graph."""
+        ckpt = self.activation_checkpointing
+        nodes = maybe_checkpointed(ckpt, self.node_encoder, data.x)
+        edge_sets = [(maybe_checkpointed(ckpt, self.mesh_edge_encoder, data.edge_attr),
+                      data.edge_index)]
         if self.use_world_edges:
             world_index = getattr(data, "world_edge_index", None)
             world_attr = getattr(data, "world_edge_attr", None)
             if world_index is None:   # sample without world edges: empty edge set
                 world_index = data.edge_index.new_zeros(2, 0)
                 world_attr = data.edge_attr.new_zeros(0, self.world_edge_in_dim)
-            edge_sets.append((self.world_edge_encoder(world_attr), world_index))
+            edge_sets.append((maybe_checkpointed(ckpt, self.world_edge_encoder, world_attr),
+                              world_index))
         globals_, graph = None, None
         if self.use_globals:
             globals_, graph = self.global_encoder(data.u), graph_index(data, nodes.shape[0])
 
-        nodes, _, _ = run_blocks(self.processor, nodes, edge_sets, globals_, graph)
-        return self.decoder(nodes)
+        nodes, _, _ = run_blocks(self.processor, nodes, edge_sets, globals_, graph,
+                                 checkpointing=ckpt)
+        return maybe_checkpointed(ckpt, self.decoder, nodes)
 
 
 def count_parameters(model: nn.Module) -> int:

@@ -10,10 +10,9 @@ with the project.
 
 - Further recent architectures, integrated and tested as they are published
 - More complex crash scenarios, with all architectures side by side
-- Training on the full `deforming_plate` training split, as in MeshGraphNets and MGN-T
+- Training on the full `deforming_plate` training split
 - Less memory and computation per node
 - Scaling to full-vehicle meshes as soon as the data require it
-- A published test suite for every stage of the pipeline
 - Verification of the general data structures and of the readers on further real crash
   datasets ([verification status](../concepts/graphs.md#general-meshes-and-run-parameters))
 - Further development of the CrashDefNet app ([the app](../guides/app.md))

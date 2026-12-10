@@ -42,9 +42,10 @@ data need a config adapted to their [features](training.md#choose-the-features).
 
 What the container does:
 
-1. GPU check (name and VRAM)
+1. GPU check (name and VRAM of every visible GPU)
 2. Checks that `/data` contains the three dataset files (aborts with a hint otherwise)
-3. `python train/train.py --config $CONFIG --data-dir /data --device auto`
+3. `python train/train.py --config $CONFIG --data-dir /data --device auto`, or with
+   `NPROC` > 1 the same under `torchrun --standalone --nproc_per_node=$NPROC`
 
 `--device auto` overrides `[training].device` of the TOML: `cuda` in the GPU container,
 `cpu` if no GPU is visible. Extra arguments are passed on to `train.py`:
@@ -52,6 +53,10 @@ What the container does:
 ```bash
 docker compose run --rm train --epochs 50 --batch-size 4
 ```
+
+**Several GPUs:** `NPROC` in `.env` (or `NPROC=4 docker compose up`) starts one training
+process per GPU ([several GPUs](training.md#several-gpus)). The container sees every GPU
+of the host; the entrypoint stops if `NPROC` exceeds their number.
 
 **Results** end up on the host under `./checkpoints/<checkpoint_dir of the config>/`.
 Own configs go into `configs/`; the folder is mounted, so they can be edited without a
@@ -112,7 +117,8 @@ Copy the dataset folder separately. Alternatively copy the repository and run
   reservation. With the `deforming_plate` protocol dataset each DataLoader worker costs
   ~0.3 GB, and on 4 vCPU / 8 GB RAM 3 workers fit. A dataset larger than the limit stops
   the workers with a bus error; for splits that do not fit into RAM or `/dev/shm`:
-  `[data] lazy = true`.
+  `[data] lazy = true`. With `NPROC` > 1 every process holds the dataset and runs its own
+  workers: `shm_size`, RAM and vCPUs need `NPROC` times as much.
 
 ## Other CUDA versions
 

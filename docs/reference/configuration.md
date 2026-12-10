@@ -30,7 +30,7 @@ protocol fixes most of them ([protocol](../guides/comparison-protocol.md#trainin
 | `num_dataloader_workers` | `0` | DataLoader processes that build the graphs; 0: in the main process (CPU), 2–4 on a GPU machine |
 | `lazy` | `false` | Read the frames from `dataset.db` on access instead of loading the splits into memory, for splits that do not fit into RAM |
 | `cache_frames` | `0` | Lazy: frames kept per process, least recently used out; 0: no cache |
-| `static_cache_mb` | `1024` | Lazy: static graph data (mesh edges, world edge selection, rest positions) kept per process, in MB |
+| `static_cache_mb` | `1024` | Static graph data kept per process with lazy loading (mesh edges, world edge selection, rest positions), and the exclusion lists of `self_contact_aware` kept on the training device, in MB |
 | `local_features` | unset | Local input features the model sees: static node features of the export by name (`static_feature_names` in `metadata.json`); `[]`: none; unset: all |
 | `global_features` | unset | Global input features the model sees: run parameters of the export by name (`global_feature_names` in `metadata.json`); `[]`: none; unset: all |
 | `target_fields` | unset | Result fields the model predicts besides the velocity, by name (`target_feature_names` in `metadata.json`), with their `<name>_prev` inputs; `[]`: the velocity only; unset: all |
@@ -79,8 +79,11 @@ protocol fixes most of them ([protocol](../guides/comparison-protocol.md#trainin
 | Key | Default | Description |
 |---|---|---|
 | `epochs` | `100` | Training epochs |
-| `batch_size` | `2` | Graphs per optimizer step (MeshGraphNets paper 2, MGN-T paper 32) |
-| `micro_batch_size` | unset | Machine setting: graphs per forward pass, a divisor of `batch_size`; `batch_size / micro_batch_size` passes make one optimizer step with the same result. Unset: `batch_size` |
+| `batch_size` | `2` | Graphs per optimizer step (MeshGraphNets paper 2, MGN-T paper 32); on several GPUs those of all processes, a multiple of their number |
+| `micro_batch_size` | unset | Machine setting: graphs per forward pass, a divisor of `batch_size` (on several GPUs of the graphs per process); the passes of a batch make one optimizer step with the same result. Unset: `batch_size` |
+| `activation_checkpointing` | `false` | Machine setting: recompute the activations of every encoder, message passing and transformer block and the decoder in the backward pass instead of storing them: less GPU memory per sample for about one more forward pass, with the same result |
+| `subgraph_nodes` | unset | Machine setting: graphs with more nodes run in patches of at most this many nodes, each as a subgraph with the halo its predictions depend on: the same predictions and gradients with the memory of one subgraph, for about one more forward pass (MGN-T: two). Also in validation and rollout. Unset: whole graphs |
+| `mixed_precision` | `"none"` | `bf16`: the training passes run in bfloat16 (autocast), with less activation memory; the numerics change, so compare with a run in `none` (float32). Validation and rollouts stay in float32. On a GPU without bfloat16 (NVIDIA before Ampere) the training warns and runs in float32 with `activation_checkpointing` |
 | `learning_rate` | `0.0001` | Initial learning rate of Adam (MeshGraphNets and MGN-T papers: 1e-4) |
 | `weight_decay` | `0.0` | Weight decay of Adam |
 | `max_grad_norm` | `1.0` | Gradient clipping to this norm |
@@ -134,7 +137,7 @@ protocol fixes most of them ([protocol](../guides/comparison-protocol.md#trainin
 | Key | Default | Description |
 |---|---|---|
 | `enabled` | `false` | Replace the `*_prev` inputs of a share of the nodes by the model's prediction (history layout only) |
-| `start_ratio` | `1.0` | Share of the nodes that keep the ground truth at epoch 0 |
+| `start_ratio` | `1.0` | Share of the nodes that keep the ground truth at the start of the warmup, from which it falls; the first epoch keeps it on all nodes, whatever this value |
 | `end_ratio` | `0.3` | Share of the nodes that keep the ground truth after the warmup |
 | `warmup_epochs` | `50` | Epochs over which the share goes linearly from the start to the end ratio |
 | `steps` | `1` | Predicted steps before the sample: the model rolls out from the ground truth this many steps back, so that its inputs carry the drift of a short rollout; with more than 1 the share applies to whole samples instead of nodes |
@@ -223,6 +226,7 @@ The keys of `python -m dataset_preprocessor.export --config FILE`, each with the
 |---|---|---|
 | `block_mb` | `1024` | LS-DYNA / VTK: read the frames of a run in blocks of about this size (MB), so a run need not fit into memory |
 | `edge_stats_stride` | `1` | Fit the edge statistics (a contact search per frame) on every k-th sample of a trajectory only; 1 = all |
+| `workers` | `1` | Processes for the statistics of the train runs, which read the runs a second time; 1 = this process only |
 
 ### [components]
 
@@ -246,8 +250,11 @@ The keys of `python predict/rollout.py --config FILE`, each with the default and
 | `max_steps` | – | Steps per trajectory (default: all) |
 | `device` | `auto` | Auto: the GPU if available |
 | `export_vtu` | `--export-vtu` | Write one .vtu per step (prediction / ground truth / error); needs pyvista |
+| `vtu_trajectories` | – | With --export-vtu: only these trajectories, e.g. test_traj0136 (default: all); with --animate the animated one is always written |
+| `vtu_every` | `1` | With --export-vtu: every k-th frame of the dataset, and the last one |
 | `one_step` | `--one-step` | Also compute the one-step rollout metrics RMSE-1 (a second model call per step) |
 | `lazy` | – | Read the frames from dataset.db on access instead of loading the split (default: as in the training) |
+| `subgraph_nodes` | – | Run graphs with more nodes in subgraphs of at most this many nodes with their halos, with the same predictions; 0: whole graphs (default: as in the training) |
 
 ### [evaluation]
 

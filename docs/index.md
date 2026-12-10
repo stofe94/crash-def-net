@@ -23,7 +23,7 @@ OpenRadioss-BumperBeam-DoE135 (CC BY-NC 4.0); right: MGN-T
     [Quick start](getting-started/quick-start.md) ·
     [Installation](getting-started/installation.md) ·
     [First training](getting-started/first-training.md) ·
-    [Bumper beam](getting-started/bumper-beam.md)
+    [Bumper beam DoE](getting-started/bumper-beam.md)
 
 - **Guides**
 
@@ -73,7 +73,7 @@ start runs on Google Colab ([quick start](getting-started/quick-start.md)).
 
 MGN-T on a real crash example, OpenRadioss runs of a bumper beam against a pole. On a design
 of experiments of 135 runs, with geometry, velocity, thickness and pole position varied, from
-the undeformed state on 14 unseen runs, next to the results of Akhare et al.:
+the undeformed state on 14 unseen runs, next to the results of [Akhare et al.][pdf-akhare2026]:
 [bumper beam DoE](results/bumper-beam-doe.md). Over the whole impact on 7 unseen runs with
 varied beam thickness and pole position: [bumper beam](results/bumper-beam.md).
 
@@ -81,3 +81,5 @@ MGN-T and MeshGraphNets under the same protocol on 20 unseen test geometries of
 DeepMind's original splits, made with an earlier version of CrashDefNet:
 [deforming plate results](results/deforming-plate.md). The numbers are preliminary and not a
 reproduction of the papers.
+
+[pdf-akhare2026]: https://arxiv.org/pdf/2605.27758

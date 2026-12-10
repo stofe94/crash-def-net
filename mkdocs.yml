@@ -89,7 +89,7 @@ nav:
       - Quick start: getting-started/quick-start.md
       - Installation: getting-started/installation.md
       - "Tutorial: first training": getting-started/first-training.md
-      - "Tutorial: bumper beam": getting-started/bumper-beam.md
+      - "Tutorial: bumper beam DoE": getting-started/bumper-beam.md
   - Guides:
       - Export a dataset: guides/export.md
       - Train a model: guides/training.md
